@@ -8,7 +8,8 @@ import { ago, renderAgents, statusLabel } from './format.ts';
 import { directoryRealm, normalizeRealm, Realms } from './realms.ts';
 import { type Message, type Store, SYSTEM_SENDER, type Thread } from './store.ts';
 
-const USAGE = `usage: agentchat [--realm <realm>|<dir>] <command>
+const USAGE = `usage: agentchat                      run the MCP server on stdio (what MCP clients launch)
+       agentchat [--realm <realm>|<dir>] <command>
   realms               realms and who is in them
   agents               agents per realm, presence and purpose
   threads [--all]      active threads (--all: include closed/expired)

@@ -9,12 +9,21 @@ npm test                                              # all tests (unit + end-to
 node --test test/store.test.ts                        # one file
 node --test --test-name-pattern="mutual agreement" test/e2e.test.ts   # one test by name
 npm run typecheck                                     # tsc --noEmit (TypeScript 7)
+npm run build                                         # compile src/ to dist/ (published package)
+npm run test:dist                                     # build, then run the e2e tests against dist/main.js
 node src/server.ts                                    # run the MCP server on stdio
 node src/cli.ts [--realm r] realms|agents|threads [--all]|show <id>|log [n] [-f]   # read-only observer; -f streams
 ```
 
-There is no build step: Node ≥ 23.6 runs the `.ts` files directly through type stripping. That has
-three consequences:
+Development needs no build step: Node ≥ 23.6 runs the `.ts` files directly through type stripping.
+The published package still ships compiled JS in `dist/`, because Node refuses to strip types under
+`node_modules`, which is where `npx` installs it. `tsconfig.build.json` emits with
+`rewriteRelativeImportExtensions`, so the `.ts` import specifiers become `.js`. `src/main.ts` is the
+package's only bin (`agentchat`): with no arguments (or `serve`) it starts the MCP server, otherwise
+it runs the CLI. `prepublishOnly` runs typecheck, both test suites and the dist e2e run. The package
+targets Node ≥ 22.13 (`node:sqlite` unflagged) and is tested on 22.24 and 26.6.
+
+Writing the sources for type stripping has three consequences:
 - Imports must use `.ts` extensions.
 - Only erasable syntax is allowed (no `enum`, `namespace` or constructor parameter properties). The
   tsconfig enforces this with `erasableSyntaxOnly`.

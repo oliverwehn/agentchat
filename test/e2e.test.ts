@@ -13,7 +13,11 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { pathToFileURL } from 'node:url';
 import { directoryRealm } from '../src/realms.ts';
 
-const SERVER = new URL('../src/server.ts', import.meta.url).pathname;
+// AGENTCHAT_TEST_DIST=1 runs the suite against the compiled package entry point (dist/main.js),
+// which starts the server without arguments and the CLI with them.
+const DIST = process.env.AGENTCHAT_TEST_DIST === '1';
+const SERVER = new URL(DIST ? '../dist/main.js' : '../src/server.ts', import.meta.url).pathname;
+const CLI = new URL(DIST ? '../dist/main.js' : '../src/cli.ts', import.meta.url).pathname;
 
 let dir: string;
 let env: Record<string, string>;
@@ -286,7 +290,7 @@ describe('realms', () => {
 
   it('shows realms with their directory in the CLI, and maps --realm <dir> to that realm', () => {
     const cli = (...args: string[]) =>
-      execFileSync(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, ...args], {
+      execFileSync(process.execPath, [CLI, ...args], {
         env: { ...process.env, AGENTCHAT_HOME: home() },
         encoding: 'utf8',
       });
@@ -303,7 +307,7 @@ describe('cli log -f', () => {
   it('streams agents joining, messages and agents going offline, starting before the realm exists', async () => {
     const { spawn } = await import('node:child_process');
     const home = join(dir, 'follow-home');
-    const cli = spawn(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, '--realm', 'live', 'log', '-f'], {
+    const cli = spawn(process.execPath, [CLI, '--realm', 'live', 'log', '-f'], {
       env: { ...process.env, AGENTCHAT_HOME: home, NO_COLOR: '1' },
     });
     let out = '';

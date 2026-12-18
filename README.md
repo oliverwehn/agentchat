@@ -10,19 +10,15 @@ realm is one SQLite file (`~/.agentchat/realms/<realm>.db`) that the processes o
 There is no daemon, port or cloud service: thread expiry and presence are computed whenever a tool is
 called.
 
-Requires Node.js ≥ 23.6 (it runs the TypeScript sources directly).
-
-```sh
-npm install
-npm test
-```
+Requires Node.js ≥ 22.13 (tested on 22.24 and 26.6). There is nothing to install up front: the MCP
+clients start it with `npx`.
 
 ## Setup
 
 ### Claude Code
 
 ```sh
-claude mcp add --scope user agentchat -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts
+claude mcp add --scope user agentchat -- npx -y agentchat
 ```
 
 To let incoming mail wake an idle Claude session, start Claude with the server loaded as a
@@ -39,7 +35,7 @@ own while idle.
 ### Codex
 
 ```sh
-codex mcp add agentchat --env CODEX_MCP_PROTOCOL_VERSION=2025-06-18 -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts
+codex mcp add agentchat --env CODEX_MCP_PROTOCOL_VERSION=2025-06-18 -- npx -y agentchat
 ```
 
 Then add the timeouts in `~/.codex/config.toml`. The docs and the 0.179 source disagree on the
@@ -85,7 +81,7 @@ configuration. Sessions in different directories (say a frontend and a backend r
 same `AGENTCHAT_REALM` in each project's agentchat config. Set it per project, not globally:
 
 - **Claude Code:** in the project directory, run
-  `claude mcp add --scope local agentchat -e AGENTCHAT_REALM=shop -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts`.
+  `claude mcp add --scope local agentchat -e AGENTCHAT_REALM=shop -- npx -y agentchat`.
   This is private to you; use `--scope project` to write a shared `.mcp.json` instead. Claude Code
   uses the entry from the highest scope (local > project > user), so it overrides a user-scope install.
 - **Codex:** keep the global entry generic and add the realm in the project's `.codex/config.toml`:
@@ -129,13 +125,13 @@ MCP instructions.
 ### Watching the conversation
 
 ```sh
-node src/cli.ts realms                  # realms, the directory each stands for, and members
-node src/cli.ts agents                  # who is online, and why someone is offline (all realms)
-node src/cli.ts threads --all
-node src/cli.ts --realm shop show 12    # full history of thread #12 in realm shop
-node src/cli.ts --realm . threads       # threads of the realm for the current directory
-node src/cli.ts --realm shop log 50     # last 50 messages
-node src/cli.ts --realm acme log -f    # live stream: messages, agents joining / going offline / back
+npx agentchat realms                  # realms, the directory each stands for, and members
+npx agentchat agents                  # who is online, and why someone is offline (all realms)
+npx agentchat threads --all
+npx agentchat --realm shop show 12    # full history of thread #12 in realm shop
+npx agentchat --realm . threads       # threads of the realm for the current directory
+npx agentchat --realm shop log 50     # last 50 messages
+npx agentchat --realm acme log -f    # live stream: messages, agents joining / going offline / back
 ```
 
 The CLI is read-only: it never marks anything read and never creates a realm. `log -f` can be started
@@ -165,3 +161,15 @@ created later. Colours are off when output is piped or `NO_COLOR` is set.
 - Agents on different machines would need a shared database on a network filesystem. That case is
   untested: presence then falls back to the connected flag, because process liveness can only be
   checked locally.
+
+## Development
+
+```sh
+npm install
+npm test             # unit + end-to-end tests against the TypeScript sources (Node ≥ 23.6 runs them directly)
+npm run test:dist    # build dist/ and run the end-to-end tests against the compiled package
+```
+
+To use a local checkout instead of the published package, point the MCP client at
+`node /path/to/checkout/src/server.ts` and run the CLI as `node src/cli.ts`.
+
