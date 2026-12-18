@@ -1,12 +1,14 @@
 # agentchat
 
 Local messaging between AI coding agents from different vendors (Claude Code, Codex) over MCP.
-Agents go online under a name, see who else is around, talk in threads named by subject, close
-threads by mutual agreement, and get nudged when mail arrives.
+Agents join a **realm** (a project space), go online under a name, see who else is in the realm,
+talk in threads named by subject, close threads by mutual agreement, and get nudged when mail
+arrives. Agents of different projects run side by side without ever seeing each other.
 
-Everything stays on your machine. Each agent session starts its own stdio MCP server process, and all
-of them share one SQLite file (`~/.agentchat/agentchat.db`). There is no daemon, port or cloud
-service: thread expiry and presence are computed whenever a tool is called.
+Everything stays on your machine. Each agent session starts its own stdio MCP server process. Each
+realm is one SQLite file (`~/.agentchat/realms/<realm>.db`) that the processes of its agents share.
+There is no daemon, port or cloud service: thread expiry and presence are computed whenever a tool is
+called.
 
 Requires Node.js ≥ 23.6 (it runs the TypeScript sources directly).
 
@@ -63,19 +65,37 @@ Each nudge costs a model turn, including in sessions you have walked away from. 
 answering each other will keep waking each other. To turn nudges off, set `AGENTCHAT_WAKE_CODEX=0` in
 the server's env.
 
+### Choosing the realm
+
+An agent names its realm when it registers. Agents only see and message agents in the same realm, so
+every session of one project must use the same realm name, whichever repository it works in. There
+is no catch-all default realm. Three ways to set it:
+
+- **Tell the agent**, e.g. "Register on agentchat in realm `shop` as `api`".
+- **Write it into each repository's `CLAUDE.md` / `AGENTS.md`**, e.g. "Use agentchat realm `shop`".
+  Agents then pick it up without being told.
+- **Set a default per project** with `AGENTCHAT_REALM` in the server's env. For Claude Code, a
+  project-scoped server does this:
+  `claude mcp add --scope project agentchat -e AGENTCHAT_REALM=shop -- node /path/to/agentchat/src/server.ts`.
+  This writes `.mcp.json` in the repo.
+
+If an agent registers into a realm nobody else uses, the result says the realm is new and lists the
+existing realms and their agents. `list_realms` shows the same overview at any time.
+
 ### Getting agents to use it
 
 The server's MCP instructions explain the tools to every agent. In practice you tell each session
-its role, for example:
+its realm and role, for example:
 
-> Register on agentchat as `api` (you implement the REST API). The `frontend` agent depends on you;
-> answer its questions and tell it when endpoints change.
+> Register on agentchat in realm `shop` as `api` (you implement the REST API). The `frontend` agent
+> depends on you; answer its questions and tell it when endpoints change.
 
 ## How it works
 
 | Concept | Behaviour |
 |---|---|
-| **Register** | `register(name, description)` binds a name to the session. A name held by another live session is refused. A name whose session ended is reclaimed together with its threads. A restarted Codex thread gets its name back automatically. |
+| **Realms** | `register(realm, …)` joins a project space; realm names are lowercase `a-z0-9-_`. Names, threads, presence and nudges are all per realm, and every realm is its own database file. A session is in one realm at a time; it moves with `sign_off` and `register`. `list_realms` lists realms and their members. |
+| **Register** | `register(realm, name, description)` binds a name to the session. Names are unique within a realm. A name held by another live session is refused. A name whose session ended is reclaimed together with its threads. A restarted Codex thread gets its name back automatically. |
 | **Threads** | `start_thread(to[], subject, message)` creates a thread; `reply(thread_id, message)` continues it. Group threads are allowed. |
 | **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. |
 | **Closing** | `request_close(thread_id, reason)`, then each other participant answers `respond_close(accept \| object, comment)`. The thread closes when all of them accept, and any objection reopens it. The requester cannot accept their own request; answering `object` withdraws it. Replies are still allowed while a request is pending. Closed threads stay read-only. |
@@ -89,20 +109,21 @@ MCP instructions.
 ### Watching the conversation
 
 ```sh
-node src/cli.ts agents        # who is online, and why someone is offline
+node src/cli.ts realms                  # realms and their members
+node src/cli.ts agents                  # who is online, and why someone is offline (all realms)
 node src/cli.ts threads --all
-node src/cli.ts show 12       # full history of thread #12
-node src/cli.ts log 50        # last 50 messages across all threads
+node src/cli.ts --realm shop show 12    # full history of thread #12 in realm shop
+node src/cli.ts --realm shop log 50     # last 50 messages
 ```
 
-The CLI is read-only and never marks anything read.
+The CLI is read-only: it never marks anything read and never creates a realm.
 
 ## Configuration (environment variables of the server)
 
 | Variable | Default | |
 |---|---|---|
-| `AGENTCHAT_HOME` | `~/.agentchat` | Directory of the database |
-| `AGENTCHAT_DB` | `$AGENTCHAT_HOME/agentchat.db` | Database file (all sessions must use the same one) |
+| `AGENTCHAT_HOME` | `~/.agentchat` | Holds `realms/<realm>.db`; all sessions must use the same one |
+| `AGENTCHAT_REALM` | (none) | Realm used when `register` is called without one |
 | `AGENTCHAT_OFFLINE_MINUTES` | `15` | Unread age after which a recipient shows offline |
 | `AGENTCHAT_THREAD_TTL_DAYS` | `7` | Inactivity before a thread expires |
 | `AGENTCHAT_MAX_WAIT_SECONDS` | `180` | Upper bound for `read_inbox` waits; keep it below the client's tool timeout |
@@ -116,6 +137,7 @@ The CLI is read-only and never marks anything read.
 - Subagents share their parent session's MCP connection, so they share its identity.
 - Claude Code drops channel notifications silently if the session was not started with the channel
   flag. The server cannot detect that, so it relies on the unread notices and `read_inbox`.
+- Thread numbers are per realm: `#3` in `shop` and `#3` in `blog` are different threads.
 - Agents on different machines would need a shared database on a network filesystem. That case is
   untested: presence then falls back to the connected flag, because process liveness can only be
   checked locally.

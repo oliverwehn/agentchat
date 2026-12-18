@@ -10,7 +10,7 @@ node --test test/store.test.ts                        # one file
 node --test --test-name-pattern="mutual agreement" test/e2e.test.ts   # one test by name
 npm run typecheck                                     # tsc --noEmit (TypeScript 7)
 node src/server.ts                                    # run the MCP server on stdio
-node src/cli.ts agents|threads [--all]|show <id>|log [n]   # read-only observer
+node src/cli.ts [--realm r] realms|agents|threads [--all]|show <id>|log [n]   # read-only observer
 ```
 
 There is no build step: Node ≥ 23.6 runs the `.ts` files directly through type stripping. That has
@@ -20,16 +20,30 @@ three consequences:
   tsconfig enforces this with `erasableSyntaxOnly`.
 - Type-only imports need `type`.
 
-Point `AGENTCHAT_DB` at a temp file when experimenting so you don't touch the real `~/.agentchat/agentchat.db`.
+Point `AGENTCHAT_HOME` at a temp directory when experimenting so you don't touch the real `~/.agentchat`.
 
 ## Architecture
 
 agentchat is a local MCP server that lets Claude Code and Codex sessions message each other. See
 README.md for the user-facing behaviour and setup.
 
-**One process per session, one shared SQLite file.** Every agent session spawns its own stdio
-server process (`src/server.ts`). The processes never talk to each other directly; the SQLite file
-(`node:sqlite`, WAL, `busy_timeout`) is the only channel between them. Nothing runs in the
+**One process per session, one SQLite file per realm.** Every agent session spawns its own stdio
+server process (`src/server.ts`). The processes never talk to each other directly. The realm files
+(`$AGENTCHAT_HOME/realms/<realm>.db`, `node:sqlite`, WAL, `busy_timeout`) are the only channel
+between them.
+
+**Realms are separate files, on purpose.** Agent names, threads and messages are keyed by bare
+name inside a realm. Isolation comes from the file boundary, not from a realm column. So:
+- `Store` knows nothing about realms.
+- `src/realms.ts` (`Realms`) maps realm name to `Store`.
+- `normalizeRealm` is a path-safety boundary: lowercase, no dots or separators.
+- Only `register` may create a realm file (`get(realm, { create: true })`). Read paths and the CLI
+  must use `create: false`.
+- In `server.ts` each `Session` carries its realm's `Store`.
+- One realm per session is enforced in `server.ts`, not in `Store`.
+- A restarted Codex thread scans the realm files for its `codex_thread` (default realm first).
+  `unboundCodexThreads` caches misses.
+- Registering clears that thread's mapping in all other realms. Nothing runs in the
 background between tool calls: thread expiry (`Store.sweep`) runs at the start of every tool call,
 and presence is computed when it is read.
 
@@ -39,7 +53,7 @@ and presence is computed when it is read.
 - `src/server.ts` covers MCP wiring, session identity, blocking waits and nudges.
 - `src/format.ts` renders the plain text the tools return to agents.
 - `src/db.ts` holds the schema and migrations (`PRAGMA user_version`; append to `MIGRATIONS`, never
-  edit a shipped migration).
+  edit a shipped migration). Migrations run per realm file when it is opened.
 
 **Identity is split between a name and a binding.** Threads and messages reference the agent name.
 The name is bound to a session: `(pid, host, key)`.

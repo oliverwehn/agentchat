@@ -16,7 +16,10 @@ function flag(name: string, fallback: boolean): boolean {
 }
 
 export interface Config {
-  dbPath: string;
+  /** Directory holding one SQLite file per realm (realms/<realm>.db). */
+  home: string;
+  /** Realm used when register is called without one (e.g. set per project in the MCP config). */
+  defaultRealm: string | null;
   /** Unread mail older than this marks the recipient offline (non-responsive). */
   offlineAfterMs: number;
   /** Open threads with no activity for this long expire. */
@@ -33,9 +36,9 @@ export interface Config {
 }
 
 export function loadConfig(): Config {
-  const home = process.env.AGENTCHAT_HOME || join(homedir(), '.agentchat');
   return {
-    dbPath: process.env.AGENTCHAT_DB || join(home, 'agentchat.db'),
+    home: process.env.AGENTCHAT_HOME || join(homedir(), '.agentchat'),
+    defaultRealm: process.env.AGENTCHAT_REALM?.trim() || null,
     offlineAfterMs: num('AGENTCHAT_OFFLINE_MINUTES', 15) * 60_000,
     threadTtlMs: num('AGENTCHAT_THREAD_TTL_DAYS', 7) * 86_400_000,
     maxWaitSeconds: num('AGENTCHAT_MAX_WAIT_SECONDS', 180),

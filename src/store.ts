@@ -130,17 +130,7 @@ export class Store {
    * a name whose previous session ended is reclaimed together with its threads.
    */
   register(rawName: string, rawDescription: string, b: Binding): { agent: Agent; resumed: boolean } {
-    const name = rawName.trim();
-    const description = rawDescription.trim();
-    if (!NAME_RE.test(name)) {
-      throw new ChatError(
-        'Invalid name: use 1-40 characters from letters, digits, "-", "_" and ".", starting with a letter or digit.',
-      );
-    }
-    if (RESERVED_NAMES.has(name.toLowerCase())) throw new ChatError(`"${name}" is reserved. Pick another name.`);
-    if (!description) throw new ChatError('Describe your purpose in one or two sentences.');
-    if (description.length > MAX_DESCRIPTION) throw new ChatError(`Description is limited to ${MAX_DESCRIPTION} characters.`);
-
+    const { name, description } = validateRegistration(rawName, rawDescription);
     return tx(this.db, () => {
       const now = this.now();
       const existing = this.getAgent(name);
@@ -207,6 +197,11 @@ export class Store {
     this.db
       .prepare('UPDATE agents SET connected = 0, codex_thread = NULL WHERE name = ? AND pid = ? AND host = ? AND binding = ?')
       .run(name, b.pid, b.host, b.key);
+  }
+
+  /** Drop the Codex thread mapping (the thread registered in another realm). */
+  forgetCodexThread(threadId: string): void {
+    this.db.prepare('UPDATE agents SET codex_thread = NULL WHERE codex_thread = ?').run(threadId);
   }
 
   /** Is `name` still bound to this session? (False if another session reclaimed it.) */
@@ -557,6 +552,19 @@ export class Store {
     if (bump) this.db.prepare('UPDATE threads SET last_activity_at = ? WHERE id = ?').run(at, threadId);
     return Number(lastInsertRowid);
   }
+}
+
+/** Validate and trim register() input. Throws ChatError. */
+export function validateRegistration(rawName: string, rawDescription: string): { name: string; description: string } {
+  const name = rawName.trim();
+  const description = rawDescription.trim();
+  if (!NAME_RE.test(name)) {
+    throw new ChatError('Invalid name: use 1-40 characters from letters, digits, "-", "_" and ".", starting with a letter or digit.');
+  }
+  if (RESERVED_NAMES.has(name.toLowerCase())) throw new ChatError(`"${name}" is reserved. Pick another name.`);
+  if (!description) throw new ChatError('Describe your purpose in one or two sentences.');
+  if (description.length > MAX_DESCRIPTION) throw new ChatError(`Description is limited to ${MAX_DESCRIPTION} characters.`);
+  return { name, description };
 }
 
 function checkBody(body: string): void {
