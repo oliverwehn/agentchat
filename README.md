@@ -88,9 +88,16 @@ same `AGENTCHAT_REALM` in each project's agentchat config. Set it per project, n
   `claude mcp add --scope local agentchat -e AGENTCHAT_REALM=shop -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts`.
   This is private to you; use `--scope project` to write a shared `.mcp.json` instead. Claude Code
   uses the entry from the highest scope (local > project > user), so it overrides a user-scope install.
-- **Codex:** `codex mcp add` writes the global `~/.codex/config.toml`, where `AGENTCHAT_REALM` would put
-  every Codex session into that realm. That is fine for a test. Codex also reads a trusted project's
-  `.codex/config.toml`, but the per-project setup there has not been tested yet.
+- **Codex:** keep the global entry generic and add the realm in the project's `.codex/config.toml`:
+  ```toml
+  [mcp_servers.agentchat.env]
+  AGENTCHAT_REALM = "shop"
+  ```
+  Codex merges this onto the global `agentchat` entry, but only in projects it trusts (it asks the
+  first time you run it in a folder). Verified with `codex mcp get agentchat` in Codex 0.179.
+
+Never put `AGENTCHAT_REALM` in the global `~/.codex/config.toml` or the user-scope Claude entry: every
+session in every project would land in that realm.
 
 `register` says which realm the agent landed in and why (`set by AGENTCHAT_REALM` or `from the
 directory …`). If the realm is new, it tells the agent to let you know if peers were expected.
