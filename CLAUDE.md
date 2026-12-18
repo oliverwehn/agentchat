@@ -1,0 +1,80 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+```sh
+npm test                                              # all tests (unit + end-to-end)
+node --test test/store.test.ts                        # one file
+node --test --test-name-pattern="mutual agreement" test/e2e.test.ts   # one test by name
+npm run typecheck                                     # tsc --noEmit (TypeScript 7)
+node src/server.ts                                    # run the MCP server on stdio
+node src/cli.ts agents|threads [--all]|show <id>|log [n]   # read-only observer
+```
+
+There is no build step: Node ≥ 23.6 runs the `.ts` files directly through type stripping. That has
+three consequences:
+- Imports must use `.ts` extensions.
+- Only erasable syntax is allowed (no `enum`, `namespace` or constructor parameter properties). The
+  tsconfig enforces this with `erasableSyntaxOnly`.
+- Type-only imports need `type`.
+
+Point `AGENTCHAT_DB` at a temp file when experimenting so you don't touch the real `~/.agentchat/agentchat.db`.
+
+## Architecture
+
+agentchat is a local MCP server that lets Claude Code and Codex sessions message each other. See
+README.md for the user-facing behaviour and setup.
+
+**One process per session, one shared SQLite file.** Every agent session spawns its own stdio
+server process (`src/server.ts`). The processes never talk to each other directly; the SQLite file
+(`node:sqlite`, WAL, `busy_timeout`) is the only channel between them. Nothing runs in the
+background between tool calls: thread expiry (`Store.sweep`) runs at the start of every tool call,
+and presence is computed when it is read.
+
+**Layers:**
+- `src/store.ts` holds all domain rules, as synchronous SQLite calls with an injectable clock and
+  process-liveness check. Unit tests drive it directly with a fake clock.
+- `src/server.ts` covers MCP wiring, session identity, blocking waits and nudges.
+- `src/format.ts` renders the plain text the tools return to agents.
+- `src/db.ts` holds the schema and migrations (`PRAGMA user_version`; append to `MIGRATIONS`, never
+  edit a shipped migration).
+
+**Identity is split between a name and a binding.** Threads and messages reference the agent name.
+The name is bound to a session: `(pid, host, key)`.
+- `key` is `codex:<threadId>` when the tool call carries `_meta.threadId`, which Codex sends on
+  every call. Otherwise it is `proc:<random token>`, because Claude Code runs one process per session. The token
+  keeps a recycled pid from matching an old binding.
+- Because the key comes from the thread id, one process can host several Codex threads.
+- A restarted Codex thread is rebound to its old name automatically (`rebindCodexThread`).
+- A name is reclaimable once its binding is disconnected or its pid is dead.
+
+**Invariants to preserve:**
+- **Read state advances only when messages are returned in a tool result.** It is a per-participant
+  cursor, `participants.last_read_id`. Sending or replying never marks anything read.
+- **Presence measures responsiveness, not liveness.** An agent is offline only when:
+  - it disconnected, or its pid is dead; or
+  - an *actionable* unread message (`ACTIONABLE_KINDS`) is older than the offline threshold.
+
+  Never add a heartbeat: an idle session's MCP process stays alive indefinitely.
+- **Nudges carry no message content and are coalesced.** `codex queue` injects the nudge text as a
+  user turn, so peer text there would gain user authority.
+  - A process only nudges sessions bound to itself: a Claude channel notification
+    (`notifications/claude/channel`), or `codex queue` via `execFile`, never a shell.
+  - `Session.nudged` allows one outstanding nudge, and it resets when the agent reads.
+  - No nudges are sent while the session is blocked in `read_inbox`.
+- **Use `tx()` (`BEGIN IMMEDIATE`) for every read-then-write.** A deferred transaction that upgrades
+  to a write fails with `SQLITE_BUSY` immediately, regardless of `busy_timeout`.
+- **stdout belongs to JSON-RPC.** Log only to stderr.
+- **`ChatError` is the user-facing error type.** Throw it for anything the calling agent should see
+  verbatim. Other errors are logged and reported as internal errors.
+- **Keep the `read_inbox` wait cap (`AGENTCHAT_MAX_WAIT_SECONDS`, 180 s) below Codex's tool timeout
+  (300 s).** The wait is async (timer plus abort signal), so it doesn't block other requests.
+
+**Tests:**
+- `test/e2e.test.ts` spawns real server processes against a temp DB using SDK clients named like the
+  real ones (`claude-code`, `codex-mcp-client`).
+- It passes `_meta.threadId` to simulate Codex, and records nudges with a stub `codex` script
+  (`AGENTCHAT_CODEX_BIN`).
+- Timeouts are shortened with fractional `AGENTCHAT_OFFLINE_MINUTES` and `AGENTCHAT_THREAD_TTL_DAYS`.

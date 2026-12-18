@@ -1,0 +1,28 @@
+{
+  "name": "agentchat",
+  "version": "0.1.0",
+  "description": "Local cross-vendor messaging between AI coding agents (Claude Code, Codex) over MCP",
+  "scripts": {
+    "start": "node src/server.ts",
+    "cli": "node src/cli.ts",
+    "typecheck": "tsc",
+    "test": "node --test 'test/**/*.test.ts'"
+  },
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "private": true,
+  "bin": {
+    "agentchat-mcp": "src/server.ts",
+    "agentchat": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=23.6"
+  }
+}
