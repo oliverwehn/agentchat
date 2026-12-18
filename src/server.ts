@@ -86,25 +86,27 @@ const server = new McpServer(
 
 // ------------------------------------------------------------------ realm
 
-let sessionDir: Promise<string> | null = null;
+let sessionDir: Promise<{ dir: string; via: string }> | null = null;
 
 /**
  * The directory the client session was opened in. Claude Code answers MCP roots/list with its
  * workspace; Codex has no roots but starts each session's server in the session directory, so our
- * own cwd is the fallback.
+ * own cwd is the fallback. Cached per process: pooled Codex threads (protocol 2026-07-28, which this
+ * SDK does not speak) would share it; Codex's `codex/sandbox-state` capability carries a per-call cwd
+ * if that ever matters.
  */
-function sessionDirectory(): Promise<string> {
+function sessionDirectory(): Promise<{ dir: string; via: string }> {
   sessionDir ??= (async () => {
     if (server.server.getClientCapabilities()?.roots) {
       try {
         const { roots } = await server.server.listRoots(undefined, { timeout: 5000 });
         const first = roots.find((r) => r.uri.startsWith('file://'));
-        if (first) return fileURLToPath(first.uri);
+        if (first) return { dir: fileURLToPath(first.uri), via: 'the client (MCP roots)' };
       } catch (err) {
         console.error('[agentchat] roots/list failed, using the server cwd:', (err as Error).message);
       }
     }
-    return process.cwd();
+    return { dir: process.cwd(), via: "the server's working directory" };
   })();
   return sessionDir;
 }
@@ -117,8 +119,9 @@ async function resolveRealm(): Promise<{ realm: string; origin: string; how: str
     }
     return { realm: envRealm.realm, origin: 'AGENTCHAT_REALM', how: 'set by AGENTCHAT_REALM' };
   }
-  const { realm, dir } = directoryRealm(await sessionDirectory());
-  return { realm, origin: dir, how: `from the directory ${dir}` };
+  const session = await sessionDirectory();
+  const { realm, dir } = directoryRealm(session.dir);
+  return { realm, origin: dir, how: `from the directory ${dir}, reported by ${session.via}` };
 }
 
 // ------------------------------------------------------------------ identity
@@ -162,21 +165,17 @@ async function currentSession(extra: Extra): Promise<Session | null> {
   }
   const thread = binding.codexThread;
   if (thread && !unboundCodexThreads.has(thread)) {
-    // A restarted Codex thread: find the realm it registered in (its own realm first).
+    // A restarted Codex thread gets its name back, but only in the realm it belongs to now: if its
+    // realm changed (env added/removed, opened elsewhere), it registers afresh there.
     const own = await resolveRealm().then((r) => r.realm, () => null);
-    let known = false;
-    for (const realm of new Set([...(own ? [own] : []), ...realms.names()])) {
-      try {
-        const store = realms.get(realm, { create: false });
-        if (!store) continue;
-        const name = store.rebindCodexThread(thread, binding);
-        if (name) return remember(realm, store, name, binding);
-        known ||= store.hasCodexThread(thread); // registered, but the old process still holds it: retry later
-      } catch (err) {
-        console.error(`[agentchat] rebind lookup in realm "${realm}" failed:`, (err as Error).message);
-      }
+    const store = own ? realms.get(own, { create: false }) : null;
+    if (own && store) {
+      const name = store.rebindCodexThread(thread, binding);
+      if (name) return remember(own, store, name, binding);
+      // Registered here but still held by the old, still-running process: retry on the next call.
+      if (store.hasCodexThread(thread)) return null;
     }
-    if (!known) unboundCodexThreads.add(thread);
+    unboundCodexThreads.add(thread);
   }
   return null;
 }

@@ -49,8 +49,13 @@ name inside a realm. Isolation comes from the file boundary, not from a realm co
 - The realm file records its `origin` (directory or `AGENTCHAT_REALM`) in the `meta` table, which
   the CLI shows.
 - In `server.ts` each `Session` carries its realm's `Store`.
-- A restarted Codex thread scans the realm files for its `codex_thread`, its own realm first.
-  `unboundCodexThreads` caches misses, and registering clears the thread's mapping in other realms.
+- A restarted Codex thread is rebound by its `codex_thread` only within its *current* realm. If
+  its realm changed, it registers afresh. `unboundCodexThreads` caches misses, and registering
+  clears the thread's mapping in other realms.
+- The session directory is cached per process. Pooled Codex threads (MCP 2026-07-28, which this SDK
+  doesn't speak) would share it; Codex's `codex/sandbox-state` capability carries a per-call cwd.
+- `register` reports how the directory was found ("reported by the client (MCP roots)" or "the
+  server's working directory"). This is how a live run shows which path a client takes.
 
 **Layers:**
 - `src/store.ts` holds all domain rules, as synchronous SQLite calls with an injectable clock and

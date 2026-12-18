@@ -227,7 +227,7 @@ describe('realms', () => {
     assert.notEqual(realmA.realm, realmB.realm);
 
     const reg = await call(a1.client, 'register', { name: 'ui', description: 'project A UI' }, R1);
-    assert.ok(reg.includes(`in realm "${realmA.realm}" (from the directory ${realmA.dir})`), reg);
+    assert.ok(reg.includes(`in realm "${realmA.realm}" (from the directory ${realmA.dir}, reported by the server's working directory)`), reg);
     assert.match(reg, /is new; you are its first member\. Agents started in the same directory join it automatically/);
     await call(a2.client, 'register', { name: 'api', description: 'project A API' }, R2);
     await call(b.client, 'register', { name: 'ui', description: 'project B UI' }, R1.replace('a1', 'b1'));
@@ -247,7 +247,7 @@ describe('realms', () => {
   it('uses the client root (Claude Code) over the server working directory', async () => {
     const { client } = await connect('claude-code', realmEnv(), { cwd: feB, roots: [feA] });
     const reg = await call(client, 'register', { name: 'claude-ui', description: 'Claude in project A' });
-    assert.ok(reg.includes(`in realm "${directoryRealm(feA).realm}"`), reg);
+    assert.ok(reg.includes(`in realm "${directoryRealm(feA).realm}" (from the directory ${directoryRealm(feA).dir}, reported by the client (MCP roots))`), reg);
     assert.match(reg, /api \[codex\]/, 'sees the project A agents');
   });
 
@@ -273,6 +273,17 @@ describe('realms', () => {
     assert.match(list, /worker \(you\) \[codex\] online/);
   });
 
+  it('does not pull a restarted Codex thread back into its old realm after its realm changed', async () => {
+    const R3 = '019a0000-0000-7000-8000-0000000000a3';
+    const before = await connect('codex-mcp-client', realmEnv(), { cwd: feA });
+    await call(before.client, 'register', { name: 'mover', description: 'was in A' }, R3);
+    await before.client.close();
+    await sleep(200);
+    const after = await connect('codex-mcp-client', realmEnv('acme'), { cwd: feA });
+    await assert.rejects(call(after.client, 'list_threads', {}, R3), /not registered/);
+    assert.match(await call(after.client, 'register', { name: 'mover', description: 'now in acme' }, R3), /in realm "acme"/);
+  });
+
   it('shows realms with their directory in the CLI, and maps --realm <dir> to that realm', () => {
     const cli = (...args: string[]) =>
       execFileSync(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, ...args], {
@@ -281,7 +292,7 @@ describe('realms', () => {
       });
     const realmsOut = cli('realms');
     assert.ok(realmsOut.includes(`- ${directoryRealm(feA).realm} (${directoryRealm(feA).dir}): `), realmsOut);
-    assert.match(realmsOut, /^- acme: 2\/2 online/m);
+    assert.match(realmsOut, /^- acme: 3\/3 online/m);
     const agentsOut = cli('--realm', feA, 'agents');
     assert.match(agentsOut, /project A API/);
     assert.doesNotMatch(agentsOut, /project B UI/);
