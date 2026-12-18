@@ -53,18 +53,30 @@ export class Realms {
     return store;
   }
 
-  /** Every existing realm's store (opens them as needed). */
+  /** Every existing realm's store (opens them as needed). An unreadable realm is skipped, not fatal. */
   all(): Array<[string, Store]> {
-    return this.names().map((r) => [r, this.get(r, { create: false })!] as [string, Store]);
+    const out: Array<[string, Store]> = [];
+    for (const realm of this.names()) {
+      try {
+        out.push([realm, this.get(realm, { create: false })!]);
+      } catch (err) {
+        console.error(`[agentchat] skipping unreadable realm "${realm}":`, (err as Error).message);
+      }
+    }
+    return out;
   }
 
-  /** One line per realm with its agents and who is online, for discovery. */
+  /** One line per realm with its members and who is online (names only, no descriptions or mail). */
   describe(): string {
     const lines = this.all().map(([realm, store]) => {
-      const agents = store.listAgents();
-      const online = agents.filter((a) => a.presence.online);
-      const names = agents.map((a) => (a.presence.online ? a.name : `${a.name} (offline)`)).join(', ');
-      return `- ${realm}: ${online.length}/${agents.length} online${names ? ` — ${names}` : ''}`;
+      try {
+        const agents = store.listAgents();
+        const online = agents.filter((a) => a.presence.online);
+        const names = agents.map((a) => (a.presence.online ? a.name : `${a.name} (offline)`)).join(', ');
+        return `- ${realm}: ${online.length}/${agents.length} online${names ? ` — ${names}` : ''}`;
+      } catch (err) {
+        return `- ${realm}: (unreadable: ${(err as Error).message})`;
+      }
     });
     return lines.length ? lines.join('\n') : '(no realms yet)';
   }

@@ -43,7 +43,10 @@ name inside a realm. Isolation comes from the file boundary, not from a realm co
 - One realm per session is enforced in `server.ts`, not in `Store`.
 - A restarted Codex thread scans the realm files for its `codex_thread` (default realm first).
   `unboundCodexThreads` caches misses.
-- Registering clears that thread's mapping in all other realms. Nothing runs in the
+- Registering clears that thread's mapping in all other realms.
+- Prompt wording matters here. Instructions, errors and the register result tell agents to use the
+  realm their user named and to ask otherwise. They never suggest joining a realm because it exists:
+  a wrong join mixes projects, while a split is visible and harmless. Nothing runs in the
 background between tool calls: thread expiry (`Store.sweep`) runs at the start of every tool call,
 and presence is computed when it is read.
 
@@ -87,8 +90,10 @@ The name is bound to a session: `(pid, host, key)`.
   (300 s).** The wait is async (timer plus abort signal), so it doesn't block other requests.
 
 **Tests:**
-- `test/e2e.test.ts` spawns real server processes against a temp DB using SDK clients named like the
-  real ones (`claude-code`, `codex-mcp-client`).
+- `test/e2e.test.ts` spawns real server processes against a temp `AGENTCHAT_HOME` using SDK clients
+  named like the real ones (`claude-code`, `codex-mcp-client`).
+- The main suite sets `AGENTCHAT_REALM=proj`. The `realms` suite clears it and covers isolation, path
+  safety, one realm per session, and Codex rebinding across realms.
 - It passes `_meta.threadId` to simulate Codex, and records nudges with a stub `codex` script
   (`AGENTCHAT_CODEX_BIN`).
 - Timeouts are shortened with fractional `AGENTCHAT_OFFLINE_MINUTES` and `AGENTCHAT_THREAD_TTL_DAYS`.

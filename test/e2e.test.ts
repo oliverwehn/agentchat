@@ -194,7 +194,7 @@ describe('realms', () => {
 
   it('requires a realm when no default is configured, and rejects path-like names', async () => {
     const { client } = await connect('claude-code', realmEnv());
-    await assert.rejects(call(client, 'register', { name: 'x', description: 'x' }), /Pass realm/);
+    await assert.rejects(call(client, 'register', { name: 'x', description: 'x' }), /Pass realm.*ask them/);
     for (const bad of ['../etc', 'a/b', 'has.dot', '']) {
       await assert.rejects(call(client, 'register', { realm: bad, name: 'x', description: 'x' }), /Invalid realm|Pass realm/);
     }
@@ -211,7 +211,8 @@ describe('realms', () => {
     assert.match(first, /Realm "shop" is new/);
     await call(shopApi.client, 'register', { realm: 'shop', name: 'api', description: 'shop API' });
     const blog = await call(blogFe.client, 'register', { realm: 'blog', name: 'frontend', description: 'blog UI' });
-    assert.match(blog, /Realm "blog" is new.*register there instead:\n- shop: 2\/2 online/s, 'points at the existing realm');
+    assert.match(blog, /Realm "blog" is new; you are its first member\. Other realms: shop\. Only if your user meant one/);
+    assert.doesNotMatch(blog, /shop UI|api/, 'no members or descriptions of other realms in the register result');
 
     const shopList = await call(shopFe.client, 'list_agents');
     assert.match(shopList, /Realm "shop"/);
@@ -226,6 +227,12 @@ describe('realms', () => {
     assert.match(await call(shopFe.client, 'read_inbox'), /for the shop frontend/);
     assert.match(await call(blogFe.client, 'read_inbox'), /No new messages/);
     assert.match(await call(blogFe.client, 'list_realms'), /- blog: 1\/1 online — frontend\n- shop: 2\/2 online — frontend, api\n\nYou are in realm "blog"/);
+  });
+
+  it('ignores an invalid AGENTCHAT_REALM instead of using it as a path', async () => {
+    const { client } = await connect('claude-code', { ...realmEnv(), AGENTCHAT_REALM: '../../evil' });
+    await assert.rejects(call(client, 'register', { name: 'x', description: 'x' }), /Pass realm/);
+    await client.close();
   });
 
   it('allows one realm per session; moving needs sign_off', async () => {

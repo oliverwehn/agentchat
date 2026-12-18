@@ -77,10 +77,16 @@ is no catch-all default realm. Three ways to set it:
 - **Set a default per project** with `AGENTCHAT_REALM` in the server's env. For Claude Code, a
   project-scoped server does this:
   `claude mcp add --scope project agentchat -e AGENTCHAT_REALM=shop -- node /path/to/agentchat/src/server.ts`.
-  This writes `.mcp.json` in the repo.
+  This writes `.mcp.json` in the repo. Claude Code uses the entry from the highest scope
+  (local > project > user), so this overrides the user-scope install in that repo.
 
-If an agent registers into a realm nobody else uses, the result says the realm is new and lists the
-existing realms and their agents. `list_realms` shows the same overview at any time.
+Do not set `AGENTCHAT_REALM` on the user-scope Claude server or in the global `~/.codex/config.toml`:
+it would become the default realm for every project, which is the catch-all realms exist to avoid.
+
+The agents are told to use the realm their user named and to ask when they don't know one, never to
+join a realm because it exists. If an agent registers into a realm nobody else uses, the result says
+the realm is new and names the other realms, so a typo is easy to spot. `list_realms` shows every
+realm's member names (not their descriptions or messages).
 
 ### Getting agents to use it
 

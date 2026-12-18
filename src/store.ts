@@ -199,6 +199,10 @@ export class Store {
       .run(name, b.pid, b.host, b.key);
   }
 
+  hasCodexThread(threadId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM agents WHERE codex_thread = ? LIMIT 1').get(threadId) !== undefined;
+  }
+
   /** Drop the Codex thread mapping (the thread registered in another realm). */
   forgetCodexThread(threadId: string): void {
     this.db.prepare('UPDATE agents SET codex_thread = NULL WHERE codex_thread = ?').run(threadId);
