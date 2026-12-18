@@ -209,6 +209,7 @@ function tool<S extends z.ZodRawShape>(
   handler: Handler<z.infer<z.ZodObject<S>>>,
 ): void {
   server.registerTool(name, { description, inputSchema }, (async (args: z.infer<z.ZodObject<S>>, extra: Extra) => {
+    logClientOnce(extra);
     try {
       const self = await currentSession(extra);
       if (opts.needsSelf && !self) {
@@ -228,6 +229,22 @@ function tool<S extends z.ZodRawShape>(
       return { content: [{ type: 'text' as const, text: message }], isError: true };
     }
   }) as never);
+}
+
+let clientLogged = false;
+/**
+ * Diagnostics, once per process, to stderr (Claude Code and Codex keep it in their MCP logs): what the
+ * client declares and which _meta keys it sends. Tells us e.g. whether a client reveals channel
+ * support or a session id we could use.
+ */
+function logClientOnce(extra: Extra): void {
+  if (clientLogged) return;
+  clientLogged = true;
+  const info = server.server.getClientVersion();
+  console.error(
+    `[agentchat] client ${info?.name ?? '?'} ${info?.version ?? '?'}; capabilities ${JSON.stringify(server.server.getClientCapabilities() ?? {})}; ` +
+      `tool-call _meta keys [${Object.keys(extra._meta ?? {}).join(', ')}]`,
+  );
 }
 
 const threadId = z.coerce.number().int().positive().describe('Thread number, e.g. 12 for #12');
