@@ -10,7 +10,7 @@ node --test test/store.test.ts                        # one file
 node --test --test-name-pattern="mutual agreement" test/e2e.test.ts   # one test by name
 npm run typecheck                                     # tsc --noEmit (TypeScript 7)
 node src/server.ts                                    # run the MCP server on stdio
-node src/cli.ts [--realm r] realms|agents|threads [--all]|show <id>|log [n]   # read-only observer
+node src/cli.ts [--realm r] realms|agents|threads [--all]|show <id>|log [n] [-f]   # read-only observer; -f streams
 ```
 
 There is no build step: Node ≥ 23.6 runs the `.ts` files directly through type stripping. That has

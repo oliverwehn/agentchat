@@ -298,3 +298,31 @@ describe('realms', () => {
     assert.doesNotMatch(agentsOut, /project B UI/);
   });
 });
+
+describe('cli log -f', () => {
+  it('streams agents joining, messages and agents going offline, starting before the realm exists', async () => {
+    const { spawn } = await import('node:child_process');
+    const home = join(dir, 'follow-home');
+    const cli = spawn(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, '--realm', 'live', 'log', '-f'], {
+      env: { ...process.env, AGENTCHAT_HOME: home, NO_COLOR: '1' },
+    });
+    let out = '';
+    cli.stdout.on('data', (d: Buffer) => (out += d.toString()));
+    try {
+      await until(() => out.includes('Waiting for realm "live"'));
+      const a = await connect('claude-code', { AGENTCHAT_HOME: home, AGENTCHAT_REALM: 'live' });
+      const b = await connect('codex-mcp-client', { AGENTCHAT_HOME: home, AGENTCHAT_REALM: 'live' });
+      await call(a.client, 'register', { name: 'alice', description: 'frontend' });
+      await until(() => out.includes('live watching'));
+      await call(b.client, 'register', { name: 'bob', description: 'backend' }, 'T-live');
+      await until(() => out.includes('+ bob joined [codex] — backend'));
+      await call(a.client, 'start_thread', { to: ['bob'], subject: 'Streamed', message: 'line one\nline two' });
+      await until(() => /live #1 "Streamed"  alice → bob\n {4}line one\n {4}line two/.test(out));
+      await b.client.close();
+      await until(() => /bob is offline \((signed off or session ended|session ended)\)/.test(out));
+      assert.equal(out.match(/line one/g)!.length, 1, 'no message is printed twice');
+    } finally {
+      cli.kill('SIGINT');
+    }
+  });
+});

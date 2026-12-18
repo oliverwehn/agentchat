@@ -135,9 +135,12 @@ node src/cli.ts threads --all
 node src/cli.ts --realm shop show 12    # full history of thread #12 in realm shop
 node src/cli.ts --realm . threads       # threads of the realm for the current directory
 node src/cli.ts --realm shop log 50     # last 50 messages
+node src/cli.ts --realm acme log -f    # live stream: messages, agents joining / going offline / back
 ```
 
-The CLI is read-only: it never marks anything read and never creates a realm.
+The CLI is read-only: it never marks anything read and never creates a realm. `log -f` can be started
+before the realm exists; it waits for it. Without `--realm` it streams every realm, including ones
+created later. Colours are off when output is piped or `NO_COLOR` is set.
 
 ## Configuration (environment variables of the server)
 
