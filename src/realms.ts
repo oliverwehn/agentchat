@@ -1,5 +1,6 @@
-import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { openDb } from './db.ts';
 import { ChatError, Store, type StoreOptions } from './store.ts';
 
@@ -17,6 +18,27 @@ export function normalizeRealm(raw: string): string {
     );
   }
   return realm;
+}
+
+/**
+ * The realm for a working directory: its folder name plus a short hash of the full path, so two
+ * unrelated projects that both live in a folder called "frontend" never share a realm.
+ */
+export function directoryRealm(dir: string): { realm: string; dir: string } {
+  let full = resolve(dir);
+  try {
+    full = realpathSync(full);
+  } catch {
+    // keep the resolved path if it does not exist (any more)
+  }
+  const slug =
+    basename(full)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^[^a-z0-9]+|-+$/g, '')
+      .slice(0, 30) || 'dir';
+  const hash = createHash('sha256').update(full).digest('hex').slice(0, 6);
+  return { realm: `${slug}-${hash}`, dir: full };
 }
 
 export class Realms {
@@ -43,14 +65,24 @@ export class Realms {
     return this.stores.has(realm) || existsSync(this.path(realm));
   }
 
-  /** Open a realm's store. Only `create: true` (registration) may bring a new realm into existence. */
-  get(realm: string, opts: { create: boolean }): Store | null {
+  /**
+   * Open a realm's store. Only `create: true` (registration) may bring a new realm into existence;
+   * `origin` (e.g. the directory it stands for) is recorded when the realm is created.
+   */
+  get(realm: string, opts: { create: boolean; origin?: string }): Store | null {
     const cached = this.stores.get(realm);
     if (cached) return cached;
     if (!opts.create && !existsSync(this.path(realm))) return null;
     const store = new Store(openDb(this.path(realm)), this.opts);
+    if (opts.origin) store.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('origin', ?)").run(opts.origin);
     this.stores.set(realm, store);
     return store;
+  }
+
+  /** Where a realm came from ("AGENTCHAT_REALM" or a directory), if recorded. */
+  origin(store: Store): string | null {
+    const row = store.db.prepare("SELECT value FROM meta WHERE key = 'origin'").get() as { value: string } | undefined;
+    return row?.value ?? null;
   }
 
   /** Every existing realm's store (opens them as needed). An unreadable realm is skipped, not fatal. */
@@ -73,7 +105,9 @@ export class Realms {
         const agents = store.listAgents();
         const online = agents.filter((a) => a.presence.online);
         const names = agents.map((a) => (a.presence.online ? a.name : `${a.name} (offline)`)).join(', ');
-        return `- ${realm}: ${online.length}/${agents.length} online${names ? ` — ${names}` : ''}`;
+        const origin = this.origin(store);
+        const from = origin && origin !== 'AGENTCHAT_REALM' ? ` (${origin})` : '';
+        return `- ${realm}${from}: ${online.length}/${agents.length} online${names ? ` — ${names}` : ''}`;
       } catch (err) {
         return `- ${realm}: (unreadable: ${(err as Error).message})`;
       }

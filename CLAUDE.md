@@ -36,19 +36,21 @@ between them.
 name inside a realm. Isolation comes from the file boundary, not from a realm column. So:
 - `Store` knows nothing about realms.
 - `src/realms.ts` (`Realms`) maps realm name to `Store`.
-- `normalizeRealm` is a path-safety boundary: lowercase, no dots or separators.
-- Only `register` may create a realm file (`get(realm, { create: true })`). Read paths and the CLI
-  must use `create: false`.
+- `normalizeRealm` / `directoryRealm` are path-safety boundaries: lowercase, no dots or separators.
+- Only `register` may create a realm file (`get(realm, { create: true, origin })`). Read paths and the
+  CLI must use `create: false`.
+
+**The agent never chooses its realm.** `resolveRealm()` in `server.ts` decides it:
+- `AGENTCHAT_REALM` wins. An invalid value is a loud `register` error, never a silent fallback.
+- Otherwise the realm is `directoryRealm(sessionDirectory())`. Claude Code provides the directory
+  through MCP `roots/list`; Codex has no roots but starts each session's server in the session
+  directory, so `process.cwd()` is the fallback. The result is cached per process.
+- Directory realms are `<folder>-<6 hex of sha256(realpath)>`, so same-named folders never collide.
+- The realm file records its `origin` (directory or `AGENTCHAT_REALM`) in the `meta` table, which
+  the CLI shows.
 - In `server.ts` each `Session` carries its realm's `Store`.
-- One realm per session is enforced in `server.ts`, not in `Store`.
-- A restarted Codex thread scans the realm files for its `codex_thread` (default realm first).
-  `unboundCodexThreads` caches misses.
-- Registering clears that thread's mapping in all other realms.
-- Prompt wording matters here. Instructions, errors and the register result tell agents to use the
-  realm their user named and to ask otherwise. They never suggest joining a realm because it exists:
-  a wrong join mixes projects, while a split is visible and harmless. Nothing runs in the
-background between tool calls: thread expiry (`Store.sweep`) runs at the start of every tool call,
-and presence is computed when it is read.
+- A restarted Codex thread scans the realm files for its `codex_thread`, its own realm first.
+  `unboundCodexThreads` caches misses, and registering clears the thread's mapping in other realms.
 
 **Layers:**
 - `src/store.ts` holds all domain rules, as synchronous SQLite calls with an injectable clock and
@@ -92,8 +94,9 @@ The name is bound to a session: `(pid, host, key)`.
 **Tests:**
 - `test/e2e.test.ts` spawns real server processes against a temp `AGENTCHAT_HOME` using SDK clients
   named like the real ones (`claude-code`, `codex-mcp-client`).
-- The main suite sets `AGENTCHAT_REALM=proj`. The `realms` suite clears it and covers isolation, path
-  safety, one realm per session, and Codex rebinding across realms.
+- The main suite sets `AGENTCHAT_REALM=proj`. The `realms` suite clears it and starts servers in
+  different directories (`connect(..., { cwd, roots })`), covering directory realms, roots taking
+  precedence over the server cwd, `AGENTCHAT_REALM` overrides, isolation, Codex rebinding, and the CLI.
 - It passes `_meta.threadId` to simulate Codex, and records nudges with a stub `codex` script
   (`AGENTCHAT_CODEX_BIN`).
 - Timeouts are shortened with fractional `AGENTCHAT_OFFLINE_MINUTES` and `AGENTCHAT_THREAD_TTL_DAYS`.

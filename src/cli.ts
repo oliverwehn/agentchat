@@ -4,16 +4,16 @@
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.ts';
 import { ago, renderAgents, statusLabel } from './format.ts';
-import { normalizeRealm, Realms } from './realms.ts';
+import { directoryRealm, normalizeRealm, Realms } from './realms.ts';
 import type { Message, Store, Thread } from './store.ts';
 
-const USAGE = `usage: agentchat [--realm <realm>] <command>
+const USAGE = `usage: agentchat [--realm <realm>|<dir>] <command>
   realms               realms and who is in them
   agents               agents per realm, presence and purpose
   threads [--all]      active threads (--all: include closed/expired)
   show <id>            full history of thread #id (needs --realm if there are several realms)
   log [n]              last n messages (default 30)
-Without --realm, agents/threads/log cover every realm.`;
+Without --realm, agents/threads/log cover every realm. --realm . (or any path) means the realm of that directory.`;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -39,7 +39,8 @@ function selected(): Array<[string, Store]> {
   if (!values.realm) return realms.all();
   let realm: string;
   try {
-    realm = normalizeRealm(values.realm);
+    const isDir = values.realm === '.' || values.realm.includes('/');
+    realm = isDir ? directoryRealm(values.realm).realm : normalizeRealm(values.realm);
   } catch (err) {
     fail((err as Error).message);
   }

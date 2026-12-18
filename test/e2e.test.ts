@@ -1,13 +1,17 @@
 // End-to-end: real server processes over stdio sharing one temp DB, driven by SDK clients that
 // pose as Claude Code and Codex. A stub `codex` binary records the nudges instead of waking anything.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { pathToFileURL } from 'node:url';
+import { directoryRealm } from '../src/realms.ts';
 
 const SERVER = new URL('../src/server.ts', import.meta.url).pathname;
 
@@ -36,13 +40,24 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function connect(clientName: string, extraEnv: Record<string, string> = {}) {
-  const client = new Client({ name: clientName, version: 'test' });
+/**
+ * Start a server process and connect an SDK client to it. `cwd` is the server's working directory
+ * (Codex starts servers in the session directory); `roots` makes the client answer roots/list the
+ * way Claude Code does.
+ */
+async function connect(clientName: string, extraEnv: Record<string, string> = {}, opts: { cwd?: string; roots?: string[] } = {}) {
+  const client = new Client({ name: clientName, version: 'test' }, opts.roots ? { capabilities: { roots: { listChanged: true } } } : {});
+  if (opts.roots) {
+    const roots = opts.roots.map((dir) => ({ uri: pathToFileURL(dir).href, name: dir }));
+    client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
+  }
   const channel: string[] = [];
   client.fallbackNotificationHandler = async (n) => {
     if (n.method === 'notifications/claude/channel') channel.push(String((n.params as { content: string }).content));
   };
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...env, ...extraEnv }, stderr: 'ignore' }));
+  await client.connect(
+    new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...env, ...extraEnv }, cwd: opts.cwd, stderr: 'ignore' }),
+  );
   clients.push(client);
   return { client, channel };
 }
@@ -187,73 +202,88 @@ describe('timeouts', () => {
 });
 
 describe('realms', () => {
-  // No AGENTCHAT_REALM here: every register names its realm explicitly.
-  const realmEnv = () => ({ AGENTCHAT_HOME: join(dir, 'realms-home'), AGENTCHAT_REALM: '' });
+  // No AGENTCHAT_REALM unless a test sets one: the realm comes from the session directory.
+  const home = () => join(dir, 'realms-home');
+  const realmEnv = (realm = '') => ({ AGENTCHAT_HOME: home(), AGENTCHAT_REALM: realm });
   const R1 = '019a0000-0000-7000-8000-0000000000a1';
   const R2 = '019a0000-0000-7000-8000-0000000000a2';
+  let feA: string; // .../a/frontend
+  let feB: string; // .../b/frontend: same folder name, different project
 
-  it('requires a realm when no default is configured, and rejects path-like names', async () => {
-    const { client } = await connect('claude-code', realmEnv());
-    await assert.rejects(call(client, 'register', { name: 'x', description: 'x' }), /Pass realm.*ask them/);
-    for (const bad of ['../etc', 'a/b', 'has.dot', '']) {
-      await assert.rejects(call(client, 'register', { realm: bad, name: 'x', description: 'x' }), /Invalid realm|Pass realm/);
-    }
-    assert.match(await call(client, 'list_realms'), /no realms yet/, 'failed registrations created no realm');
-    await client.close();
+  before(() => {
+    feA = join(dir, 'projects', 'a', 'frontend');
+    feB = join(dir, 'projects', 'b', 'frontend');
+    mkdirSync(feA, { recursive: true });
+    mkdirSync(feB, { recursive: true });
   });
 
-  it('keeps the same agent name in two realms apart, including their mail', async () => {
-    const shopFe = await connect('claude-code', realmEnv());
-    const shopApi = await connect('claude-code', realmEnv());
-    const blogFe = await connect('claude-code', realmEnv());
-    const first = await call(shopFe.client, 'register', { realm: 'Shop', name: 'frontend', description: 'shop UI' });
-    assert.match(first, /in realm "shop"/, 'realm names are normalised to lowercase');
-    assert.match(first, /Realm "shop" is new/);
-    await call(shopApi.client, 'register', { realm: 'shop', name: 'api', description: 'shop API' });
-    const blog = await call(blogFe.client, 'register', { realm: 'blog', name: 'frontend', description: 'blog UI' });
-    assert.match(blog, /Realm "blog" is new; you are its first member\. Other realms: shop\. Only if your user meant one/);
-    assert.doesNotMatch(blog, /shop UI|api/, 'no members or descriptions of other realms in the register result');
+  it('derives the realm from the session directory and keeps same-named folders apart', async () => {
+    const a1 = await connect('codex-mcp-client', realmEnv(), { cwd: feA });
+    const a2 = await connect('codex-mcp-client', realmEnv(), { cwd: feA });
+    const b = await connect('codex-mcp-client', realmEnv(), { cwd: feB });
+    const realmA = directoryRealm(feA);
+    const realmB = directoryRealm(feB);
+    assert.match(realmA.realm, /^frontend-[0-9a-f]{6}$/);
+    assert.notEqual(realmA.realm, realmB.realm);
 
-    const shopList = await call(shopFe.client, 'list_agents');
-    assert.match(shopList, /Realm "shop"/);
-    assert.match(shopList, /api \[claude\]/);
-    assert.doesNotMatch(shopList, /blog UI/);
+    const reg = await call(a1.client, 'register', { name: 'ui', description: 'project A UI' }, R1);
+    assert.ok(reg.includes(`in realm "${realmA.realm}" (from the directory ${realmA.dir})`), reg);
+    assert.match(reg, /is new; you are its first member\. Agents started in the same directory join it automatically/);
+    await call(a2.client, 'register', { name: 'api', description: 'project A API' }, R2);
+    await call(b.client, 'register', { name: 'ui', description: 'project B UI' }, R1.replace('a1', 'b1'));
+
+    const listA = await call(a1.client, 'list_agents', {}, R1);
+    assert.match(listA, /api \[codex\]/);
+    assert.doesNotMatch(listA, /project B/);
     await assert.rejects(
-      call(blogFe.client, 'start_thread', { to: ['api'], subject: 'x', message: 'cross-realm?' }),
+      call(b.client, 'start_thread', { to: ['api'], subject: 'x', message: 'cross-realm?' }, R1.replace('a1', 'b1')),
       /Unknown agent\(s\): api/,
     );
-
-    await call(shopApi.client, 'start_thread', { to: ['frontend'], subject: 'Shop only', message: 'for the shop frontend' });
-    assert.match(await call(shopFe.client, 'read_inbox'), /for the shop frontend/);
-    assert.match(await call(blogFe.client, 'read_inbox'), /No new messages/);
-    assert.match(await call(blogFe.client, 'list_realms'), /- blog: 1\/1 online — frontend\n- shop: 2\/2 online — frontend, api\n\nYou are in realm "blog"/);
+    await call(a2.client, 'start_thread', { to: ['ui'], subject: 'A only', message: 'for project A' }, R2);
+    assert.match(await call(a1.client, 'read_inbox', {}, R1), /for project A/);
+    assert.match(await call(b.client, 'read_inbox', {}, R1.replace('a1', 'b1')), /No new messages/);
   });
 
-  it('ignores an invalid AGENTCHAT_REALM instead of using it as a path', async () => {
-    const { client } = await connect('claude-code', { ...realmEnv(), AGENTCHAT_REALM: '../../evil' });
-    await assert.rejects(call(client, 'register', { name: 'x', description: 'x' }), /Pass realm/);
-    await client.close();
+  it('uses the client root (Claude Code) over the server working directory', async () => {
+    const { client } = await connect('claude-code', realmEnv(), { cwd: feB, roots: [feA] });
+    const reg = await call(client, 'register', { name: 'claude-ui', description: 'Claude in project A' });
+    assert.ok(reg.includes(`in realm "${directoryRealm(feA).realm}"`), reg);
+    assert.match(reg, /api \[codex\]/, 'sees the project A agents');
   });
 
-  it('allows one realm per session; moving needs sign_off', async () => {
-    const { client } = await connect('claude-code', realmEnv());
-    await call(client, 'register', { realm: 'shop', name: 'mover', description: 'm' });
-    await assert.rejects(call(client, 'register', { realm: 'blog', name: 'mover', description: 'm' }), /sign_off first/);
-    await call(client, 'sign_off');
-    assert.match(await call(client, 'register', { realm: 'blog', name: 'mover', description: 'm' }), /in realm "blog"/);
+  it('lets AGENTCHAT_REALM override the directory, and fails loudly on an invalid value', async () => {
+    const fe = await connect('claude-code', realmEnv('Acme'), { cwd: feA });
+    const be = await connect('codex-mcp-client', realmEnv('acme'), { cwd: feB });
+    assert.match(await call(fe.client, 'register', { name: 'frontend', description: 'f' }), /in realm "acme" \(set by AGENTCHAT_REALM\)/);
+    assert.match(await call(be.client, 'register', { name: 'backend', description: 'b' }, R1), /frontend \[claude\] online/);
+
+    const bad = await connect('claude-code', realmEnv('../../evil'), { cwd: feA });
+    await assert.rejects(call(bad.client, 'register', { name: 'x', description: 'x' }), /AGENTCHAT_REALM .* is invalid/);
+    assert.ok(!existsSync(join(home(), 'evil.db')) && !existsSync(join(dir, 'evil.db')));
   });
 
-  it('hosts Codex threads of different realms on one process and rebinds each after a restart', async () => {
-    const codex = await connect('codex-mcp-client', realmEnv());
-    await call(codex.client, 'register', { realm: 'shop', name: 'worker', description: 'shop codex' }, R1);
-    await call(codex.client, 'register', { realm: 'blog', name: 'worker', description: 'blog codex' }, R2);
-    assert.match(await call(codex.client, 'list_agents', {}, R1), /Realm "shop"[\s\S]*shop codex/);
-    assert.match(await call(codex.client, 'list_agents', {}, R2), /Realm "blog"[\s\S]*blog codex/);
-    await codex.client.close();
+  it('rebinds a restarted Codex thread into its realm', async () => {
+    const first = await connect('codex-mcp-client', realmEnv(), { cwd: feB });
+    await call(first.client, 'register', { name: 'worker', description: 'B worker' }, R2);
+    await first.client.close();
     await sleep(200);
+    const restarted = await connect('codex-mcp-client', realmEnv(), { cwd: feB });
+    const list = await call(restarted.client, 'list_agents', {}, R2);
+    assert.ok(list.includes(`Realm "${directoryRealm(feB).realm}"`), list);
+    assert.match(list, /worker \(you\) \[codex\] online/);
+  });
 
-    const restarted = await connect('codex-mcp-client', realmEnv());
-    assert.match(await call(restarted.client, 'list_realms', {}, R1), /You are in realm "shop"/);
-    assert.match(await call(restarted.client, 'list_realms', {}, R2), /You are in realm "blog"/);
+  it('shows realms with their directory in the CLI, and maps --realm <dir> to that realm', () => {
+    const cli = (...args: string[]) =>
+      execFileSync(process.execPath, [new URL('../src/cli.ts', import.meta.url).pathname, ...args], {
+        env: { ...process.env, AGENTCHAT_HOME: home() },
+        encoding: 'utf8',
+      });
+    const realmsOut = cli('realms');
+    assert.ok(realmsOut.includes(`- ${directoryRealm(feA).realm} (${directoryRealm(feA).dir}): `), realmsOut);
+    assert.match(realmsOut, /^- acme: 2\/2 online/m);
+    const agentsOut = cli('--realm', feA, 'agents');
+    assert.match(agentsOut, /project A API/);
+    assert.doesNotMatch(agentsOut, /project B UI/);
   });
 });

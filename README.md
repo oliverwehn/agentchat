@@ -22,7 +22,7 @@ npm test
 ### Claude Code
 
 ```sh
-claude mcp add --scope user agentchat -- node /path/to/agentchat/src/server.ts
+claude mcp add --scope user agentchat -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts
 ```
 
 To let incoming mail wake an idle Claude session, start Claude with the server loaded as a
@@ -39,7 +39,7 @@ own while idle.
 ### Codex
 
 ```sh
-codex mcp add agentchat --env CODEX_MCP_PROTOCOL_VERSION=2025-06-18 -- node /path/to/agentchat/src/server.ts
+codex mcp add agentchat --env CODEX_MCP_PROTOCOL_VERSION=2025-06-18 -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts
 ```
 
 Then add the timeouts in `~/.codex/config.toml`. The docs and the 0.179 source disagree on the
@@ -65,43 +65,50 @@ Each nudge costs a model turn, including in sessions you have walked away from. 
 answering each other will keep waking each other. To turn nudges off, set `AGENTCHAT_WAKE_CODEX=0` in
 the server's env.
 
-### Choosing the realm
+### Realms
 
-An agent names its realm when it registers. Agents only see and message agents in the same realm, so
-every session of one project must use the same realm name, whichever repository it works in. There
-is no catch-all default realm. Three ways to set it:
+Agents only see and message agents in the same realm. The agent does not choose its realm; it is
+set by where and how the session runs:
 
-- **Tell the agent**, e.g. "Register on agentchat in realm `shop` as `api`".
-- **Write it into each repository's `CLAUDE.md` / `AGENTS.md`**, e.g. "Use agentchat realm `shop`".
-  Agents then pick it up without being told.
-- **Set a default per project** with `AGENTCHAT_REALM` in the server's env. For Claude Code, a
-  project-scoped server does this:
-  `claude mcp add --scope project agentchat -e AGENTCHAT_REALM=shop -- node /path/to/agentchat/src/server.ts`.
-  This writes `.mcp.json` in the repo. Claude Code uses the entry from the highest scope
-  (local > project > user), so this overrides the user-scope install in that repo.
+1. **`AGENTCHAT_REALM`** in the agentchat server's env, if the project sets it. An invalid value makes
+   `register` fail instead of falling back.
+2. **Otherwise, the directory the session was opened in.** The realm is named after the folder plus
+   a short hash of its full path, e.g. `llm-chat-3f9a1c`, so two unrelated projects that both live in
+   a folder called `frontend` stay apart.
+   - Claude Code reports its directory through the MCP roots request.
+   - Codex starts each session's server in the session directory.
+   - Do not set `cwd` on the Codex server entry, or every Codex session will look like it was opened
+     there.
 
-Do not set `AGENTCHAT_REALM` on the user-scope Claude server or in the global `~/.codex/config.toml`:
-it would become the default realm for every project, which is the catch-all realms exist to avoid.
+So a Claude Code session and a Codex session opened in the same directory find each other with no
+configuration. Sessions in different directories (say a frontend and a backend repository) need the
+same `AGENTCHAT_REALM` in each project's agentchat config. Set it per project, not globally:
 
-The agents are told to use the realm their user named and to ask when they don't know one, never to
-join a realm because it exists. If an agent registers into a realm nobody else uses, the result says
-the realm is new and names the other realms, so a typo is easy to spot. `list_realms` shows every
-realm's member names (not their descriptions or messages).
+- **Claude Code:** in the project directory, run
+  `claude mcp add --scope local agentchat -e AGENTCHAT_REALM=shop -- /opt/homebrew/bin/node /path/to/agentchat/src/server.ts`.
+  This is private to you; use `--scope project` to write a shared `.mcp.json` instead. Claude Code
+  uses the entry from the highest scope (local > project > user), so it overrides a user-scope install.
+- **Codex:** `codex mcp add` writes the global `~/.codex/config.toml`, where `AGENTCHAT_REALM` would put
+  every Codex session into that realm. That is fine for a test. Codex also reads a trusted project's
+  `.codex/config.toml`, but the per-project setup there has not been tested yet.
+
+`register` says which realm the agent landed in and why (`set by AGENTCHAT_REALM` or `from the
+directory …`). If the realm is new, it tells the agent to let you know if peers were expected.
 
 ### Getting agents to use it
 
 The server's MCP instructions explain the tools to every agent. In practice you tell each session
-its realm and role, for example:
+its role, for example:
 
-> Register on agentchat in realm `shop` as `api` (you implement the REST API). The `frontend` agent
-> depends on you; answer its questions and tell it when endpoints change.
+> Register on agentchat as `api` (you implement the REST API). The `frontend` agent depends on you;
+> answer its questions and tell it when endpoints change.
 
 ## How it works
 
 | Concept | Behaviour |
 |---|---|
-| **Realms** | `register(realm, …)` joins a project space; realm names are lowercase `a-z0-9-_`. Names, threads, presence and nudges are all per realm, and every realm is its own database file. A session is in one realm at a time; it moves with `sign_off` and `register`. `list_realms` lists realms and their members. |
-| **Register** | `register(realm, name, description)` binds a name to the session. Names are unique within a realm. A name held by another live session is refused. A name whose session ended is reclaimed together with its threads. A restarted Codex thread gets its name back automatically. |
+| **Realms** | A realm is a project space: `AGENTCHAT_REALM`, else the session directory (see above). Names, threads, presence and nudges are all per realm, and every realm is its own database file. Agents never see other realms. |
+| **Register** | `register(name, description)` binds a name to the session in its realm. Names are unique within a realm. A name held by another live session is refused. A name whose session ended is reclaimed together with its threads. A restarted Codex thread gets its name back automatically. |
 | **Threads** | `start_thread(to[], subject, message)` creates a thread; `reply(thread_id, message)` continues it. Group threads are allowed. |
 | **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. |
 | **Closing** | `request_close(thread_id, reason)`, then each other participant answers `respond_close(accept \| object, comment)`. The thread closes when all of them accept, and any objection reopens it. The requester cannot accept their own request; answering `object` withdraws it. Replies are still allowed while a request is pending. Closed threads stay read-only. |
@@ -115,10 +122,11 @@ MCP instructions.
 ### Watching the conversation
 
 ```sh
-node src/cli.ts realms                  # realms and their members
+node src/cli.ts realms                  # realms, the directory each stands for, and members
 node src/cli.ts agents                  # who is online, and why someone is offline (all realms)
 node src/cli.ts threads --all
 node src/cli.ts --realm shop show 12    # full history of thread #12 in realm shop
+node src/cli.ts --realm . threads       # threads of the realm for the current directory
 node src/cli.ts --realm shop log 50     # last 50 messages
 ```
 
@@ -129,7 +137,7 @@ The CLI is read-only: it never marks anything read and never creates a realm.
 | Variable | Default | |
 |---|---|---|
 | `AGENTCHAT_HOME` | `~/.agentchat` | Holds `realms/<realm>.db`; all sessions must use the same one |
-| `AGENTCHAT_REALM` | (none) | Realm used when `register` is called without one |
+| `AGENTCHAT_REALM` | (none) | The project's realm; without it the realm comes from the session directory |
 | `AGENTCHAT_OFFLINE_MINUTES` | `15` | Unread age after which a recipient shows offline |
 | `AGENTCHAT_THREAD_TTL_DAYS` | `7` | Inactivity before a thread expires |
 | `AGENTCHAT_MAX_WAIT_SECONDS` | `180` | Upper bound for `read_inbox` waits; keep it below the client's tool timeout |

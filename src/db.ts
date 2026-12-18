@@ -52,7 +52,10 @@ CREATE TABLE messages (
 CREATE INDEX messages_thread ON messages(thread_id, id);
 `;
 
-const MIGRATIONS = [SCHEMA_V1];
+// v2: realm metadata, e.g. origin = the directory a directory-derived realm stands for.
+const SCHEMA_V2 = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`;
+
+const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2];
 
 export function openDb(path: string): DatabaseSync {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
