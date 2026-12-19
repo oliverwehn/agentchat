@@ -2,6 +2,16 @@
   "name": "agentchat",
   "version": "0.3.0",
   "description": "Local messaging between AI coding agents (Claude Code, Codex) over MCP: realms, threads, mutual close, presence, wake-ups.",
+  "license": "MIT",
+  "author": "Oliver Greuter-Wehn",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oliverwehn/agentchat.git"
+  },
+  "homepage": "https://github.com/oliverwehn/agentchat#readme",
+  "bugs": {
+    "url": "https://github.com/oliverwehn/agentchat/issues"
+  },
   "private": true,
   "type": "module",
   "bin": {

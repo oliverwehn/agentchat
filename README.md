@@ -131,7 +131,7 @@ npx agentchat threads --all
 npx agentchat --realm shop show 12    # full history of thread #12 in realm shop
 npx agentchat --realm . threads       # threads of the realm for the current directory
 npx agentchat --realm shop log 50     # last 50 messages
-npx agentchat --realm acme log -f    # live stream: messages, agents joining / going offline / back
+npx agentchat --realm shop log -f     # live stream: messages, agents joining / going offline / back
 ```
 
 The CLI is read-only: it never marks anything read and never creates a realm. `log -f` can be started
