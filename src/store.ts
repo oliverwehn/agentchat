@@ -108,8 +108,9 @@ export interface StoreOptions {
   now?: () => number;
   isAlive?: (pid: number, host: string) => boolean;
   /**
-   * Upper bound for the message text one read returns (at least one message is always returned).
-   * Codex truncates MCP results at about 10k tokens; truncated mail would be marked read unseen.
+   * Upper bound, in rendered UTF-8 bytes, for the messages one read returns (at least one message is
+   * always returned). Codex truncates MCP results at about 10k tokens; truncated mail would be marked
+   * read unseen.
    */
   readBudget?: number;
   /** Messages (of any kind) one agent may send per hour, and threads it may start per hour: stops runaway loops. */
@@ -590,9 +591,15 @@ export class Store {
     };
   }
 
-  /** Rough size of messages in a tool result: text plus room for the header line. */
+  /**
+   * Approximate size of messages as rendered into a tool result, in UTF-8 bytes (closer to tokens than
+   * characters for non-Latin text): body, the "> " prefix on every line, subject and header line.
+   */
   private size(messages: Message[]): number {
-    return messages.reduce((n, m) => n + m.body.length + m.subject.length + 80, 0);
+    return messages.reduce(
+      (n, m) => n + Buffer.byteLength(m.body) + 2 * (m.body.split('\n').length) + Buffer.byteLength(m.subject) + 80,
+      0,
+    );
   }
 
   /**

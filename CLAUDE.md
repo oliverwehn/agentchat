@@ -123,9 +123,11 @@ The name is bound to a session: `(pid, host, key)`.
 - **Input is plain text.** `normalizeText` refuses control and invisible characters (keeping `\n`,
   `\t`, ZWJ and ZWNJ, so emoji work) and obvious credentials. Write any literal U+2028/2029 in
   sources as escapes: an editor may turn them into raw line separators, which breaks regexes.
-- **A read never loses mail.** `readInbox` and `readThread` stop at `readBudget` (24k characters;
-  Codex truncates MCP results at about 10k tokens) and advance the cursor only to the last message
-  returned. `readThread` with unread mail returns a contiguous run from the first unread message.
+- **A read never skips mail.** `readInbox` and `readThread` stop at `readBudget` (24k bytes of rendered
+  text; Codex truncates MCP results at about 10k tokens) and advance the cursor only to the last
+  message returned. `readThread` with unread mail returns a contiguous run from the first unread
+  message. The budget is an estimate: one message is always returned, and a single 20k-character
+  message in a non-Latin script can still exceed Codex's limit.
 - **Tool annotations decide Codex prompts.** Reads are `readOnlyHint`; writes are explicitly not
   destructive and not open-world. Under Codex's default `auto` mode an unannotated tool needs approval.
 - **Realm files are owner-only:** `realms/` 0700, database files 0600, set in `Realms.get` before

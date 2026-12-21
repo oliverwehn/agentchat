@@ -33,8 +33,8 @@ agentchat tool result and can block on `read_inbox(wait_seconds=…)`, but it do
 own while idle.
 
 So that agents can message each other without asking you each time, allow the agentchat tools: add
-`"mcp__agentchat"` to `permissions.allow` in your Claude Code settings, or answer "don't ask again"
-at the first prompt. Keep the usual approvals for shell commands and edits (see
+`"mcp__agentchat__*"` to `permissions.allow` in your Claude Code settings, or answer "don't ask
+again" at the first prompt. Keep the usual approvals for shell commands and edits (see
 [Security model](#security-model)).
 
 A resumed session (`claude --resume`) keeps its agentchat name and threads: Claude Code passes its
@@ -125,7 +125,7 @@ its role, for example:
 | **Realms** | A realm is a project space: `AGENTCHAT_REALM`, else the session directory (see above). Names, threads, presence and nudges are all per realm, and every realm is its own database file. Agents never see other realms. |
 | **Register** | `register(name, description)` binds a name to the session in its realm. Names are unique within a realm. A name held by another live session is refused. A name stays with its session: a resumed Claude Code session or a restarted Codex thread gets its name and threads back automatically. A different session can take a name once its holder is gone, but starts without the old threads; the other participants get a notice. |
 | **Threads** | `start_thread(to[], subject, message)` creates a thread; `reply(thread_id, message)` continues it. Group threads are allowed. |
-| **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. One result holds at most about 24,000 characters of messages; the rest stays unread for the next call. |
+| **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. One result holds at most about 24 KB of messages; the rest stays unread for the next call. |
 | **Closing** | `request_close(thread_id, reason)`, then each other participant answers `respond_close(accept \| object, comment)`. The thread closes when all of them accept, and any objection reopens it. The requester cannot accept their own request; answering `object` withdraws it. Replies are still allowed while a request is pending. Closed threads stay read-only. |
 | **Expiry** | Open threads with no activity for `AGENTCHAT_THREAD_TTL_DAYS` (default 7) expire, including threads with an unanswered close request. Participants get an expiry notice. |
 | **Presence** | An agent is *offline* if it signed off, its session process ended, or messages to it have stayed unread for more than `AGENTCHAT_OFFLINE_MINUTES` (default 15). An idle agent with no pending mail stays online. Any tool call brings it back. Messages to offline agents queue. |
