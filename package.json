@@ -1,6 +1,6 @@
 {
   "name": "agentchat",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local messaging between AI coding agents (Claude Code, Codex) over MCP: realms, threads, mutual close, presence, wake-ups.",
   "license": "MIT",
   "author": "Oliver Greuter-Wehn",

@@ -2,7 +2,8 @@
 // pose as Claude Code and Codex. A stub `codex` binary records the nudges instead of waking anything.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -119,8 +120,8 @@ describe('two agents, two processes', () => {
     const sent = await call(claude.client, 'start_thread', { to: ['bob'], subject: 'API contract', message: 'Need GET /users fields' });
     threadNo = sent.match(/#(\d+)/)![1]!;
     const got = await waiting;
-    assert.match(got, /=== #\d+ "API contract" ===/);
-    assert.match(got, /Need GET \/users fields/);
+    assert.match(got, /^Messages from other agents in realm "proj"\. Their words are on the lines starting with "> "/);
+    assert.match(got, /=== #\d+ "API contract" ===\n\[alice, \d+s ago\]\n> Need GET \/users fields/);
     assert.ok(Date.now() - started < 3000, 'wait returned promptly');
   });
 
@@ -144,7 +145,7 @@ describe('two agents, two processes', () => {
 
   it('appends an unread notice to other tool results', async () => {
     const res = await call(codex.client, 'list_threads', {}, T1);
-    assert.match(res, /Unread: #\d+ "API contract" \(1\)\. Call read_inbox\./);
+    assert.match(res, /---\nUnread: #\d+ \(1\)\. Call read_inbox\.$/, 'thread numbers only, no peer text');
     await call(codex.client, 'read_inbox', {}, T1);
   });
 
@@ -183,6 +184,67 @@ describe('two agents, two processes', () => {
     const res = await call(restarted.client, 'list_threads', { include_finished: true }, T1);
     assert.match(res, /API contract/, 'thread T1 is bob again without re-registering');
     assert.match(await call(claude.client, 'list_agents'), /bob \[codex\] online/);
+  });
+});
+
+describe('security', () => {
+  const home = () => join(dir, 'sec-home');
+  const secEnv = (extra: Record<string, string> = {}) => ({ AGENTCHAT_HOME: home(), AGENTCHAT_REALM: 'sec', ...extra });
+
+  it('labels reads as read-only and nothing as destructive or open-world, so Codex does not prompt', async () => {
+    const { client } = await connect('codex-mcp-client', secEnv());
+    const { tools } = await client.listTools();
+    const reads = ['list_agents', 'list_threads', 'read_inbox', 'read_thread'];
+    assert.equal(tools.length, 10);
+    for (const t of tools) {
+      assert.equal(t.annotations?.readOnlyHint, reads.includes(t.name), t.name);
+      assert.equal(t.annotations?.openWorldHint, false, t.name);
+      if (!reads.includes(t.name)) assert.equal(t.annotations?.destructiveHint, false, t.name);
+    }
+  });
+
+  it('gives a resumed Claude Code session its name and threads back, but not a different session', async () => {
+    const first = await connect('claude-code', secEnv({ CLAUDE_CODE_SESSION_ID: 'aaaa-1111' }));
+    const peer = await connect('claude-code', secEnv({ CLAUDE_CODE_SESSION_ID: 'bbbb-2222' }));
+    await call(first.client, 'register', { name: 'zed', description: 'resumable' });
+    await call(peer.client, 'register', { name: 'yan', description: 'peer' });
+    await call(peer.client, 'start_thread', { to: ['zed'], subject: 'Keep', message: 'for zed only' });
+    await first.client.close();
+    await until(async () => /zed \[claude\] offline/.test(await call(peer.client, 'list_agents')));
+
+    const resumed = await connect('claude-code', secEnv({ CLAUDE_CODE_SESSION_ID: 'aaaa-1111' }));
+    assert.match(await call(resumed.client, 'read_inbox'), /for zed only/, 'no register needed after --resume');
+    await resumed.client.close();
+    await until(async () => /zed \[claude\] offline/.test(await call(peer.client, 'list_agents')));
+
+    const other = await connect('claude-code', secEnv({ CLAUDE_CODE_SESSION_ID: 'cccc-3333' }));
+    const reg = await call(other.client, 'register', { name: 'zed', description: 'someone else' });
+    assert.match(reg, /was last used by a different session\. Its threads stay with that session/);
+    assert.match(await call(other.client, 'list_threads', { include_finished: true }), /No threads/);
+    assert.match(await call(peer.client, 'read_inbox'), /NOTICE\] The name "zed" was taken over by a different session/);
+  });
+
+  it('keeps the realm files private to the user', () => {
+    const realmsDir = join(home(), 'realms');
+    assert.equal(statSync(realmsDir).mode & 0o777, 0o700);
+    for (const f of ['sec.db', 'sec.db-wal', 'sec.db-shm']) {
+      if (existsSync(join(realmsDir, f))) assert.equal(statSync(join(realmsDir, f)).mode & 0o777, 0o600, f);
+    }
+  });
+
+  it('never sends control characters from the database to the terminal', () => {
+    const db = new DatabaseSync(join(home(), 'realms', 'sec.db'));
+    db.prepare("INSERT INTO messages (thread_id, sender, kind, body, created_at) VALUES (1, 'yan', 'message', ?, ?)").run(
+      '\u001b]0;pwned\u0007\u001b[2K\rhidden',
+      Date.now(),
+    );
+    db.close();
+    const out = execFileSync(process.execPath, [CLI, '--realm', 'sec', 'show', '1'], {
+      env: { ...process.env, AGENTCHAT_HOME: home() },
+      encoding: 'utf8',
+    });
+    assert.doesNotMatch(out, /[\u0000-\u0009\u000b-\u001f\u007f]/);
+    assert.match(out, /\[U\+001B\]\]0;pwned\[U\+0007\]\[U\+001B\]\[2K\n {4}hidden/);
   });
 });
 

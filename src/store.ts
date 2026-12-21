@@ -1,6 +1,10 @@
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { tx } from './db.ts';
+import { ChatError } from './errors.ts';
+import { normalizeText } from './text.ts';
+
+export { ChatError };
 
 export type AgentKind = 'claude' | 'codex' | 'other';
 export type ThreadStatus = 'open' | 'closing' | 'closed' | 'expired';
@@ -11,25 +15,33 @@ export type MessageKind =
   | 'close_object'
   | 'close_withdraw'
   | 'closed'
-  | 'expired';
+  | 'expired'
+  | 'notice';
 
 /** Kinds that expect a reaction. Only these count for presence and trigger nudges. */
 export const ACTIONABLE_KINDS: readonly MessageKind[] = ['message', 'close_request', 'close_object'];
 const ACTIONABLE_SQL = ACTIONABLE_KINDS.map((k) => `'${k}'`).join(',');
 
-/** Sender name used for messages the system writes itself (expiry). */
+/** Sender name used for messages the system writes itself (closing, expiry, notices). */
 export const SYSTEM_SENDER = 'agentchat';
 const RESERVED_NAMES = new Set([SYSTEM_SENDER, 'system', 'all', 'everyone']);
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
 const MAX_BODY = 20_000;
 const MAX_SUBJECT = 200;
 const MAX_DESCRIPTION = 500;
+/** Close reasons and comments. */
+const MAX_NOTE = 2_000;
+const MAX_RECIPIENTS = 10;
 
 /** Where a name is currently bound: one MCP server process, optionally one Codex thread inside it. */
 export interface Binding {
   pid: number;
   host: string;
-  /** "proc:<token>" for one-session-per-process clients, "codex:<threadId>" when the call carried a Codex thread id. */
+  /**
+   * The session: "codex:<threadId>" when the call carried a Codex thread id, "claude:<sessionId>" for
+   * Claude Code (CLAUDE_CODE_SESSION_ID, kept across --resume), else "proc:<token>" for this process.
+   * codex: and claude: keys survive restarts; a name stays with its session (see register).
+   */
   key: string;
   kind: AgentKind;
   client: string | null;
@@ -45,6 +57,8 @@ export interface Agent {
   pid: number | null;
   binding: string | null;
   codex_thread: string | null;
+  /** The binding key if it survives restarts (codex:/claude:), for rebinding; cleared on sign-off. */
+  session: string | null;
   connected: number;
   registered_at: number;
   last_seen_at: number;
@@ -88,14 +102,26 @@ export interface ThreadSummary extends Thread {
   unread: number;
 }
 
-/** An error meant to be shown to the calling agent as-is. */
-export class ChatError extends Error {}
-
 export interface StoreOptions {
   offlineAfterMs: number;
   threadTtlMs: number;
   now?: () => number;
   isAlive?: (pid: number, host: string) => boolean;
+  /**
+   * Upper bound for the message text one read returns (at least one message is always returned).
+   * Codex truncates MCP results at about 10k tokens; truncated mail would be marked read unseen.
+   */
+  readBudget?: number;
+  /** Messages (of any kind) one agent may send per hour, and threads it may start per hour: stops runaway loops. */
+  maxMessagesPerHour?: number;
+  maxThreadsPerHour?: number;
+}
+
+const HOUR = 3_600_000;
+
+/** Stable binding keys survive a restart of the session's server process. */
+export function isStableKey(key: string): boolean {
+  return key.startsWith('codex:') || key.startsWith('claude:');
 }
 
 export function processIsAlive(pid: number, host: string): boolean {
@@ -114,6 +140,9 @@ export class Store {
   readonly threadTtlMs: number;
   readonly now: () => number;
   readonly isAlive: (pid: number, host: string) => boolean;
+  readonly readBudget: number;
+  readonly maxMessagesPerHour: number;
+  readonly maxThreadsPerHour: number;
 
   constructor(db: DatabaseSync, opts: StoreOptions) {
     this.db = db;
@@ -121,15 +150,25 @@ export class Store {
     this.threadTtlMs = opts.threadTtlMs;
     this.now = opts.now ?? Date.now;
     this.isAlive = opts.isAlive ?? processIsAlive;
+    this.readBudget = opts.readBudget ?? 24_000;
+    this.maxMessagesPerHour = opts.maxMessagesPerHour ?? 120;
+    this.maxThreadsPerHour = opts.maxThreadsPerHour ?? 20;
   }
 
   // ---------------------------------------------------------------- agents
 
   /**
-   * Claim a name for a session. A name held by another live, connected session is refused;
-   * a name whose previous session ended is reclaimed together with its threads.
+   * Claim a name for a session. A name held by another live, connected session is refused. A name
+   * whose session ended can be claimed again: by the same session (same stable key: a resumed Claude
+   * Code session or Codex thread) together with its threads; by a different session only without
+   * them. The earlier session's threads stay with it: the newcomer is removed from them and the
+   * other participants get a notice. So nobody inherits mail that was meant for someone else.
    */
-  register(rawName: string, rawDescription: string, b: Binding): { agent: Agent; resumed: boolean } {
+  register(
+    rawName: string,
+    rawDescription: string,
+    b: Binding,
+  ): { agent: Agent; resumed: boolean; tookOver: boolean; leftThreads: number } {
     const { name, description } = validateRegistration(rawName, rawDescription);
     return tx(this.db, () => {
       const now = this.now();
@@ -146,33 +185,78 @@ export class Store {
             'share one identity. Call sign_off first if you really want to switch names.',
         );
       }
-      if (b.codexThread) {
-        // A Codex thread maps to at most one name; forget older names it used.
-        this.db.prepare('UPDATE agents SET codex_thread = NULL WHERE codex_thread = ? AND name <> ?').run(b.codexThread, name);
+      const session = isStableKey(b.key) ? b.key : null;
+      if (session) {
+        // A session maps to at most one name; forget older names it used.
+        this.db.prepare('UPDATE agents SET session = NULL WHERE session = ? AND name <> ?').run(session, name);
       }
+      const tookOver = existing !== undefined && existing.binding !== b.key;
+      const leftThreads = tookOver ? this.leaveAllThreads(existing.name, b) : 0;
       this.db
         .prepare(
-          `INSERT INTO agents (name, description, kind, client, host, pid, binding, codex_thread, connected, registered_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          `INSERT INTO agents (name, description, kind, client, host, pid, binding, codex_thread, session, connected, registered_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
            ON CONFLICT(name) DO UPDATE SET
              description = excluded.description, kind = excluded.kind, client = excluded.client,
-             host = excluded.host, pid = excluded.pid, binding = excluded.binding,
-             codex_thread = excluded.codex_thread, connected = 1, last_seen_at = excluded.last_seen_at`,
+             host = excluded.host, pid = excluded.pid, binding = excluded.binding, codex_thread = excluded.codex_thread,
+             session = excluded.session, connected = 1, registered_at = CASE WHEN binding = excluded.binding
+               THEN registered_at ELSE excluded.registered_at END, last_seen_at = excluded.last_seen_at`,
         )
-        .run(name, description, b.kind, b.client, b.host, b.pid, b.key, b.codexThread, now, now);
-      return { agent: this.getAgent(name)!, resumed: existing !== undefined };
+        .run(name, description, b.kind, b.client, b.host, b.pid, b.key, b.codexThread, session, now, now);
+      return { agent: this.getAgent(name)!, resumed: existing !== undefined && !tookOver, tookOver, leftThreads };
     });
   }
 
   /**
-   * Restore the identity of a Codex thread after its server process restarted (resume, reconnect).
-   * Returns the agent name, or null if this thread never registered.
+   * Remove a name from all its threads because a different session took it over. Active threads get
+   * a notice; a thread left with a single participant closes; a pending close request starts over.
+   * Returns the number of active threads left.
    */
-  rebindCodexThread(threadId: string, b: Binding): string | null {
+  private leaveAllThreads(name: string, by: Binding): number {
+    const threads = this.db
+      .prepare('SELECT t.id, t.status FROM participants p JOIN threads t ON t.id = p.thread_id WHERE p.agent = ?')
+      .all(name) as Array<{ id: number; status: ThreadStatus }>;
+    const now = this.now();
+    let active = 0;
+    for (const t of threads) {
+      this.db.prepare('DELETE FROM participants WHERE thread_id = ? AND agent = ?').run(t.id, name);
+      if (t.status !== 'open' && t.status !== 'closing') continue;
+      active++;
+      const left = (this.db.prepare('SELECT COUNT(*) AS c FROM participants WHERE thread_id = ?').get(t.id) as { c: number }).c;
+      const notice =
+        `The name "${name}" was taken over by a different session (${by.client ?? by.kind}), which is not part of this thread. ` +
+        `Earlier messages from "${name}" came from the previous session.`;
+      if (left < 2) {
+        this.db.prepare("UPDATE threads SET status = 'closed', closed_at = ? WHERE id = ?").run(now, t.id);
+        this.insertMessage(t.id, SYSTEM_SENDER, 'notice', `${notice} No other participant is left, so the thread is closed.`, now, false);
+      } else {
+        if (t.status === 'closing') {
+          this.db.prepare("UPDATE threads SET status = 'open', close_requested_by = NULL WHERE id = ?").run(t.id);
+          this.db.prepare('UPDATE participants SET close_vote = NULL WHERE thread_id = ?').run(t.id);
+        }
+        this.insertMessage(
+          t.id,
+          SYSTEM_SENDER,
+          'notice',
+          notice + (t.status === 'closing' ? ' The pending close request was cancelled; request it again if the thread is done.' : ''),
+          now,
+          false,
+        );
+      }
+    }
+    return active;
+  }
+
+  /**
+   * Restore the identity of a session whose server process restarted (Codex thread resumed or
+   * reconnected, Claude Code session resumed). Returns the agent name, or null if this session never
+   * registered here (or signed off).
+   */
+  rebindSession(key: string, b: Binding): string | null {
     return tx(this.db, () => {
       const agent = this.db
-        .prepare('SELECT * FROM agents WHERE codex_thread = ? ORDER BY last_seen_at DESC LIMIT 1')
-        .get(threadId) as Agent | undefined;
+        .prepare('SELECT * FROM agents WHERE session = ? ORDER BY last_seen_at DESC LIMIT 1')
+        .get(key) as Agent | undefined;
       if (!agent) return null;
       if (agent.connected && !this.sameBinding(agent, b) && this.bindingAlive(agent)) return null;
       this.db
@@ -190,22 +274,22 @@ export class Store {
   }
 
   /**
-   * Explicit sign-off. Unlike release() on process exit, this also forgets the Codex thread mapping so
-   * the next call from that thread does not silently rebind the name.
+   * Explicit sign-off. Unlike release() on process exit, this also forgets the session mapping so the
+   * next call from that session does not silently rebind the name.
    */
   signOff(name: string, b: Pick<Binding, 'pid' | 'host' | 'key'>): void {
     this.db
-      .prepare('UPDATE agents SET connected = 0, codex_thread = NULL WHERE name = ? AND pid = ? AND host = ? AND binding = ?')
+      .prepare('UPDATE agents SET connected = 0, session = NULL WHERE name = ? AND pid = ? AND host = ? AND binding = ?')
       .run(name, b.pid, b.host, b.key);
   }
 
-  hasCodexThread(threadId: string): boolean {
-    return this.db.prepare('SELECT 1 FROM agents WHERE codex_thread = ? LIMIT 1').get(threadId) !== undefined;
+  hasSession(key: string): boolean {
+    return this.db.prepare('SELECT 1 FROM agents WHERE session = ? LIMIT 1').get(key) !== undefined;
   }
 
-  /** Drop the Codex thread mapping (the thread registered in another realm). */
-  forgetCodexThread(threadId: string): void {
-    this.db.prepare('UPDATE agents SET codex_thread = NULL WHERE codex_thread = ?').run(threadId);
+  /** Drop the session mapping (the session registered in another realm). */
+  forgetSession(key: string): void {
+    this.db.prepare('UPDATE agents SET session = NULL WHERE session = ?').run(key);
   }
 
   /** Is `name` still bound to this session? (False if another session reclaimed it.) */
@@ -265,11 +349,9 @@ export class Store {
 
   // ---------------------------------------------------------------- threads
 
-  startThread(from: string, to: string[], rawSubject: string, body: string): { thread: Thread; recipients: Agent[] } {
-    const subject = rawSubject.trim();
-    if (!subject) throw new ChatError('A thread needs a subject.');
-    if (subject.length > MAX_SUBJECT) throw new ChatError(`Subject is limited to ${MAX_SUBJECT} characters.`);
-    checkBody(body);
+  startThread(from: string, to: string[], rawSubject: string, rawBody: string): { thread: Thread; recipients: Agent[] } {
+    const subject = normalizeText('subject', rawSubject, { max: MAX_SUBJECT, singleLine: true, required: 'A thread needs a subject.' });
+    const body = checkBody(rawBody);
 
     const recipients: Agent[] = [];
     const unknown: string[] = [];
@@ -287,9 +369,11 @@ export class Store {
       );
     }
     if (!recipients.length) throw new ChatError('Name at least one other agent in "to".');
+    if (recipients.length > MAX_RECIPIENTS) throw new ChatError(`A thread can have at most ${MAX_RECIPIENTS} recipients.`);
 
     return tx(this.db, () => {
       const now = this.now();
+      this.checkRate(from, true);
       const { lastInsertRowid } = this.db
         .prepare(
           "INSERT INTO threads (subject, created_by, created_at, last_activity_at, status) VALUES (?, ?, ?, ?, 'open')",
@@ -304,18 +388,20 @@ export class Store {
     });
   }
 
-  reply(from: string, threadId: number, body: string): { thread: Thread; others: Agent[] } {
-    checkBody(body);
+  reply(from: string, threadId: number, rawBody: string): { thread: Thread; others: Agent[] } {
+    const body = checkBody(rawBody);
     return tx(this.db, () => {
       const thread = this.requireParticipant(from, threadId);
       requireActive(thread);
+      this.checkRate(from, false);
       this.insertMessage(threadId, from, 'message', body, this.now());
       return { thread, others: this.otherParticipants(threadId, from) };
     });
   }
 
   /** Ask the other participants to agree to close the thread. */
-  requestClose(from: string, threadId: number, reason: string): Thread {
+  requestClose(from: string, threadId: number, rawReason: string): Thread {
+    const reason = normalizeText('reason', rawReason, { max: MAX_NOTE });
     return tx(this.db, () => {
       const thread = this.requireParticipant(from, threadId);
       requireActive(thread);
@@ -326,9 +412,10 @@ export class Store {
             : `${thread.close_requested_by} already requested to close #${threadId}. Answer with respond_close.`,
         );
       }
+      this.checkRate(from, false);
       this.db.prepare('UPDATE participants SET close_vote = NULL WHERE thread_id = ?').run(threadId);
       this.db.prepare("UPDATE threads SET status = 'closing', close_requested_by = ? WHERE id = ?").run(from, threadId);
-      this.insertMessage(threadId, from, 'close_request', reason.trim() || '(no reason given)', this.now());
+      this.insertMessage(threadId, from, 'close_request', reason || '(no reason given)', this.now());
       return this.getThread(threadId)!;
     });
   }
@@ -343,13 +430,14 @@ export class Store {
     decision: 'accept' | 'object',
     comment: string,
   ): { outcome: 'closed' | 'accepted' | 'objected' | 'withdrawn'; waitingFor: string[] } {
+    const text = normalizeText('comment', comment, { max: MAX_NOTE });
     return tx(this.db, () => {
       const thread = this.requireParticipant(from, threadId);
       if (thread.status !== 'closing') {
         throw new ChatError(`Thread #${threadId} has no pending close request (status: ${thread.status}).`);
       }
+      this.checkRate(from, false);
       const now = this.now();
-      const text = comment.trim();
       const reopen = () => {
         this.db.prepare("UPDATE threads SET status = 'open', close_requested_by = NULL WHERE id = ?").run(threadId);
         this.db.prepare('UPDATE participants SET close_vote = NULL WHERE thread_id = ?').run(threadId);
@@ -409,23 +497,28 @@ export class Store {
 
   // ---------------------------------------------------------------- reading
 
-  /** Unread messages addressed to `agent` (oldest first). Returning them marks them read. */
+  /**
+   * Unread messages addressed to `agent` (oldest first), at most `limit` and about readBudget
+   * characters. Returning them marks them read; the rest stays unread for the next call.
+   */
   readInbox(agent: string, opts: { threadId?: number; limit?: number } = {}): { messages: Message[]; remaining: number } {
     const limit = opts.limit ?? 50;
     if (opts.threadId !== undefined) this.requireParticipant(agent, opts.threadId);
     const where = opts.threadId !== undefined ? 'AND p.thread_id = ?' : '';
     const params: Array<string | number> = opts.threadId !== undefined ? [agent, opts.threadId, limit] : [agent, limit];
-    const messages = this.db
-      .prepare(
-        `SELECT m.id, m.thread_id, t.subject, m.sender, m.kind, m.body, m.created_at
-           FROM participants p
-           JOIN messages m ON m.thread_id = p.thread_id AND m.id > p.last_read_id AND m.sender <> p.agent
-           JOIN threads t ON t.id = p.thread_id
-          WHERE p.agent = ? ${where}
-          ORDER BY m.id
-          LIMIT ?`,
-      )
-      .all(...params) as unknown as Message[];
+    const messages = this.withinBudget(
+      this.db
+        .prepare(
+          `SELECT m.id, m.thread_id, t.subject, m.sender, m.kind, m.body, m.created_at
+             FROM participants p
+             JOIN messages m ON m.thread_id = p.thread_id AND m.id > p.last_read_id AND m.sender <> p.agent
+             JOIN threads t ON t.id = p.thread_id
+            WHERE p.agent = ? ${where}
+            ORDER BY m.id
+            LIMIT ?`,
+        )
+        .all(...params) as unknown as Message[],
+    );
     if (messages.length) {
       tx(this.db, () => {
         const latest = new Map<number, number>();
@@ -439,24 +532,44 @@ export class Store {
     return { messages, remaining: this.unreadCount(agent, opts.threadId) };
   }
 
-  /** Recent history of one thread (always including every unread message). Marks the thread read. */
+  /**
+   * History of one thread, marked read up to the last message shown. With unread messages it shows a
+   * contiguous run starting at the first unread one (plus earlier context up to `limit`, if the budget
+   * allows), so nothing unread is ever skipped: what does not fit stays unread and `newer` says so.
+   */
   readThread(
     agent: string,
     threadId: number,
     limit = 30,
-  ): { thread: Thread; participants: Participant[]; messages: Message[]; older: number } {
+  ): { thread: Thread; participants: Participant[]; messages: Message[]; older: number; newer: number } {
     const thread = this.requireParticipant(agent, threadId);
-    const n = Math.max(limit, this.unreadCount(agent, threadId));
-    const messages = (
-      this.db
-        .prepare(
-          `SELECT m.id, m.thread_id, t.subject, m.sender, m.kind, m.body, m.created_at
-             FROM messages m JOIN threads t ON t.id = m.thread_id
-            WHERE m.thread_id = ? ORDER BY m.id DESC LIMIT ?`,
-        )
-        .all(threadId, n) as unknown as Message[]
-    ).reverse();
-    const total = (this.db.prepare('SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?').get(threadId) as { c: number }).c;
+    const select = `SELECT m.id, m.thread_id, t.subject, m.sender, m.kind, m.body, m.created_at
+                      FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.thread_id = ?`;
+    const { first } = this.db
+      .prepare(
+        `SELECT MIN(m.id) AS first FROM messages m JOIN participants p ON p.thread_id = m.thread_id AND p.agent = ?
+          WHERE m.thread_id = ? AND m.id > p.last_read_id AND m.sender <> p.agent`,
+      )
+      .get(agent, threadId) as { first: number | null };
+
+    let messages: Message[];
+    if (first !== null) {
+      const unread = this.db.prepare(`${select} AND m.id >= ? ORDER BY m.id`).all(threadId, first) as unknown as Message[];
+      messages = this.withinBudget(unread);
+      if (messages.length === unread.length && messages.length < limit) {
+        const context = this.db
+          .prepare(`${select} AND m.id < ? ORDER BY m.id DESC LIMIT ?`)
+          .all(threadId, first, limit - messages.length) as unknown as Message[];
+        messages = [...this.withinBudget(context, this.readBudget - this.size(messages), true).reverse(), ...messages];
+      }
+    } else {
+      const recent = this.db.prepare(`${select} ORDER BY m.id DESC LIMIT ?`).all(threadId, limit) as unknown as Message[];
+      messages = this.withinBudget(recent).reverse();
+    }
+
+    const count = (cmp: string, id: number) =>
+      (this.db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE thread_id = ? AND id ${cmp} ?`).get(threadId, id) as { c: number }).c;
+    const firstShown = messages[0];
     const last = messages.at(-1);
     if (last) {
       tx(this.db, () =>
@@ -468,7 +581,34 @@ export class Store {
     const participants = this.db
       .prepare('SELECT agent, last_read_id, close_vote FROM participants WHERE thread_id = ? ORDER BY rowid')
       .all(threadId) as unknown as Participant[];
-    return { thread, participants, messages, older: total - messages.length };
+    return {
+      thread,
+      participants,
+      messages,
+      older: firstShown ? count('<', firstShown.id) : 0,
+      newer: last ? count('>', last.id) : 0,
+    };
+  }
+
+  /** Rough size of messages in a tool result: text plus room for the header line. */
+  private size(messages: Message[]): number {
+    return messages.reduce((n, m) => n + m.body.length + m.subject.length + 80, 0);
+  }
+
+  /**
+   * The leading messages that fit into `budget` characters. At least one, unless `optional` (then
+   * nothing may fit): a single message is at most MAX_BODY, which is below the budget.
+   */
+  private withinBudget(messages: Message[], budget = this.readBudget, optional = false): Message[] {
+    const out: Message[] = [];
+    let used = 0;
+    for (const m of messages) {
+      const n = this.size([m]);
+      if ((out.length || optional) && used + n > budget) break;
+      used += n;
+      out.push(m);
+    }
+    return out;
   }
 
   listThreads(agent: string, includeFinished: boolean): ThreadSummary[] {
@@ -542,6 +682,31 @@ export class Store {
 
   // ---------------------------------------------------------------- helpers
 
+  /** Refuse to send when the agent is sending far more than a working agent would: a runaway loop. */
+  private checkRate(agent: string, newThread: boolean): void {
+    const since = this.now() - HOUR;
+    if (newThread) {
+      const { c } = this.db
+        .prepare('SELECT COUNT(*) AS c FROM threads WHERE created_by = ? AND created_at > ?')
+        .get(agent, since) as { c: number };
+      if (c >= this.maxThreadsPerHour) {
+        throw new ChatError(
+          `You started ${c} threads in the last hour, the limit. Continue existing threads with reply, or wait. ` +
+            'The limit stops agents from looping on each other.',
+        );
+      }
+    }
+    const { c } = this.db
+      .prepare('SELECT COUNT(*) AS c FROM messages WHERE sender = ? AND created_at > ?')
+      .get(agent, since) as { c: number };
+    if (c >= this.maxMessagesPerHour) {
+      throw new ChatError(
+        `You sent ${c} messages in the last hour, the limit. Wait before sending more. ` +
+          'The limit stops agents from looping on each other; if you are in such a loop, stop replying.',
+      );
+    }
+  }
+
   private requireParticipant(agent: string, threadId: number): Thread {
     const thread = this.getThread(threadId);
     const member = thread && this.db.prepare('SELECT 1 FROM participants WHERE thread_id = ? AND agent = ?').get(threadId, agent);
@@ -561,19 +726,21 @@ export class Store {
 /** Validate and trim register() input. Throws ChatError. */
 export function validateRegistration(rawName: string, rawDescription: string): { name: string; description: string } {
   const name = rawName.trim();
-  const description = rawDescription.trim();
   if (!NAME_RE.test(name)) {
     throw new ChatError('Invalid name: use 1-40 characters from letters, digits, "-", "_" and ".", starting with a letter or digit.');
   }
   if (RESERVED_NAMES.has(name.toLowerCase())) throw new ChatError(`"${name}" is reserved. Pick another name.`);
-  if (!description) throw new ChatError('Describe your purpose in one or two sentences.');
-  if (description.length > MAX_DESCRIPTION) throw new ChatError(`Description is limited to ${MAX_DESCRIPTION} characters.`);
+  const description = normalizeText('description', rawDescription, {
+    max: MAX_DESCRIPTION,
+    singleLine: true,
+    required: 'Describe your purpose in one or two sentences.',
+  });
   return { name, description };
 }
 
-function checkBody(body: string): void {
-  if (!body.trim()) throw new ChatError('Message is empty.');
+function checkBody(body: string): string {
   if (body.length > MAX_BODY) throw new ChatError(`Message is limited to ${MAX_BODY} characters; split it or point to a file.`);
+  return normalizeText('message', body, { max: MAX_BODY, required: 'Message is empty.' });
 }
 
 function requireActive(thread: Thread): void {

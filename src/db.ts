@@ -13,7 +13,7 @@ CREATE TABLE agents (
   host          TEXT,
   pid           INTEGER,                  -- server process the name is bound to
   binding       TEXT,                     -- session key inside that process ("proc:<token>" or "codex:<threadId>")
-  codex_thread  TEXT,                     -- Codex thread UUID, used for codex queue nudges and rebinding
+  codex_thread  TEXT,                     -- Codex thread UUID (informational since v3; see agents.session)
   connected     INTEGER NOT NULL DEFAULT 0,
   registered_at INTEGER NOT NULL,
   last_seen_at  INTEGER NOT NULL
@@ -55,10 +55,20 @@ CREATE INDEX messages_thread ON messages(thread_id, id);
 // v2: realm metadata, e.g. origin = the directory a directory-derived realm stands for.
 const SCHEMA_V2 = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`;
 
-const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2];
+// v3: names stay with their session. `session` holds the binding key if it survives restarts
+// (codex:<thread>, claude:<session id>) and replaces codex_thread for rebinding; codex_thread is kept
+// for information. The sender index serves the per-sender rate limits.
+const SCHEMA_V3 = `
+ALTER TABLE agents ADD COLUMN session TEXT;
+UPDATE agents SET session = 'codex:' || codex_thread WHERE codex_thread IS NOT NULL;
+CREATE INDEX agents_session ON agents(session);
+CREATE INDEX messages_sender ON messages(sender, created_at);
+`;
+
+const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 
 export function openDb(path: string): DatabaseSync {
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA journal_mode = WAL');

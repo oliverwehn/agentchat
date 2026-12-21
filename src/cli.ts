@@ -7,6 +7,7 @@ import { loadConfig } from './config.ts';
 import { ago, renderAgents, statusLabel } from './format.ts';
 import { directoryRealm, normalizeRealm, Realms } from './realms.ts';
 import { type Message, type Store, SYSTEM_SENDER, type Thread } from './store.ts';
+import { clean, oneLine, quote } from './text.ts';
 
 const USAGE = `usage: agentchat                      run the MCP server on stdio (what MCP clients launch)
        agentchat [--realm <realm>|<dir>] <command>
@@ -60,22 +61,27 @@ const KIND_TEXT: Record<Message['kind'], string> = {
   close_withdraw: 'withdrew the close request',
   closed: 'thread closed',
   expired: 'thread expired',
+  notice: 'notice',
 };
 
-/** One message as a stream event: header line plus indented body. */
+/**
+ * One message as a stream event: header line plus indented body. Everything from the database goes
+ * through clean/oneLine/quote: a message must not be able to send escape sequences to the terminal or
+ * fake a header line (body lines are always indented).
+ */
 function renderEvent(realm: string, store: Store, m: Message): string {
-  const head = `${paint('dim', time(m.created_at))} ${paint('magenta', realm)} ${paint('bold', `#${m.thread_id}`)} "${m.subject}"`;
+  const head = `${paint('dim', time(m.created_at))} ${paint('magenta', realm)} ${paint('bold', `#${m.thread_id}`)} ${quote(m.subject)}`;
   let who: string;
+  const label = KIND_TEXT[m.kind] ?? oneLine(m.kind);
   if (m.sender === SYSTEM_SENDER) {
-    who = paint('yellow', KIND_TEXT[m.kind]);
+    who = paint('yellow', label);
   } else {
     const to = (store.db.prepare('SELECT agent FROM participants WHERE thread_id = ? AND agent <> ? ORDER BY rowid').all(m.thread_id, m.sender) as Array<{ agent: string }>)
-      .map((p) => p.agent)
+      .map((p) => oneLine(p.agent))
       .join(', ');
-    const label = KIND_TEXT[m.kind];
-    who = `${paint('cyan', m.sender)} → ${to}${label ? ` ${paint('yellow', `(${label})`)}` : ''}`;
+    who = `${paint('cyan', oneLine(m.sender))} → ${to}${label ? ` ${paint('yellow', `(${label})`)}` : ''}`;
   }
-  const body = m.body
+  const body = clean(m.body)
     .split('\n')
     .map((l) => `    ${l}`)
     .join('\n');
@@ -161,7 +167,7 @@ async function follow(backlog: number): Promise<never> {
         known.add(realm);
         const roster = store.listAgents();
         for (const a of roster) presence.set(`${realm}/${a.name}`, state(a.presence.online, a.presence.reason));
-        const who = roster.map((a) => `${a.name} (${a.presence.online ? 'online' : 'offline'})`).join(', ');
+        const who = roster.map((a) => `${oneLine(a.name)} (${a.presence.online ? 'online' : 'offline'})`).join(', ');
         console.log(agentEvent(realm, paint('dim', `watching${who ? ` — ${who}` : ' — no agents yet'}`)));
         batch.push([realm, store, atStart.has(realm) ? messagesAfter(store, 0, backlog) : messagesAfter(store, 0)]);
         continue;
@@ -175,11 +181,11 @@ async function follow(backlog: number): Promise<never> {
         if (prev === next) continue;
         presence.set(key, next);
         if (prev === undefined) {
-          console.log(agentEvent(realm, `${paint('green', `+ ${a.name}`)} joined [${a.kind}] — ${a.description}`));
+          console.log(agentEvent(realm, `${paint('green', `+ ${oneLine(a.name)}`)} joined [${oneLine(a.kind)}] — ${oneLine(a.description)}`));
         } else if (a.presence.online) {
-          console.log(agentEvent(realm, `${paint('green', a.name)} is online`));
+          console.log(agentEvent(realm, `${paint('green', oneLine(a.name))} is online`));
         } else {
-          console.log(agentEvent(realm, `${paint('red', a.name)} is offline (${a.presence.reason})`));
+          console.log(agentEvent(realm, `${paint('red', oneLine(a.name))} is offline (${a.presence.reason})`));
         }
       }
     }
@@ -226,7 +232,7 @@ switch (cmd) {
       console.log(`[${realm}]`);
       if (!rows.length) console.log('  No threads.');
       for (const t of rows) {
-        console.log(`  #${t.id} "${t.subject}" [${statusLabel(t)}] ${t.people} — ${t.n} msg, last ${ago(t.last_activity_at, now)}`);
+        console.log(`  #${t.id} ${quote(t.subject)} [${statusLabel(t)}] ${oneLine(t.people ?? '')} — ${t.n} msg, last ${ago(t.last_activity_at, now)}`);
       }
     }
     break;
@@ -235,7 +241,7 @@ switch (cmd) {
     const [realm, store] = selected[0] ?? fail('No realms yet.');
     const id = Number(arg?.replace(/^#/, ''));
     const t = store.getThread(id) ?? fail(`No thread #${arg} in realm "${realm}".`);
-    console.log(`[${realm}] #${t.id} "${t.subject}" [${statusLabel(t)}], started by ${t.created_by} ${ago(t.created_at, now)}\n`);
+    console.log(`[${realm}] #${t.id} ${quote(t.subject)} [${statusLabel(t)}], started by ${oneLine(t.created_by)} ${ago(t.created_at, now)}\n`);
     const msgs = store.db
       .prepare('SELECT m.*, t.subject FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.thread_id = ? ORDER BY m.id')
       .all(id) as unknown as Message[];

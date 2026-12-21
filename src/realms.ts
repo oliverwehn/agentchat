@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { openDb } from './db.ts';
 import { ChatError, Store, type StoreOptions } from './store.ts';
+import { oneLine } from './text.ts';
 
 // A realm is a project-scoped space. Each realm is its own SQLite file, so agents, threads and
 // names of different projects cannot mix: there is no query that spans two realms.
@@ -73,6 +74,7 @@ export class Realms {
     const cached = this.stores.get(realm);
     if (cached) return cached;
     if (!opts.create && !existsSync(this.path(realm))) return null;
+    this.makePrivate(this.path(realm));
     const store = new Store(openDb(this.path(realm)), this.opts);
     if (opts.origin) store.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('origin', ?)").run(opts.origin);
     this.stores.set(realm, store);
@@ -104,9 +106,9 @@ export class Realms {
       try {
         const agents = store.listAgents();
         const online = agents.filter((a) => a.presence.online);
-        const names = agents.map((a) => (a.presence.online ? a.name : `${a.name} (offline)`)).join(', ');
+        const names = agents.map((a) => (a.presence.online ? oneLine(a.name) : `${oneLine(a.name)} (offline)`)).join(', ');
         const origin = this.origin(store);
-        const from = origin && origin !== 'AGENTCHAT_REALM' ? ` (${origin})` : '';
+        const from = origin && origin !== 'AGENTCHAT_REALM' ? ` (${oneLine(origin)})` : '';
         return `- ${realm}${from}: ${online.length}/${agents.length} online${names ? ` — ${names}` : ''}`;
       } catch (err) {
         return `- ${realm}: (unreadable: ${(err as Error).message})`;
@@ -118,6 +120,32 @@ export class Realms {
   closeAll(): void {
     for (const store of this.stores.values()) store.db.close();
     this.stores.clear();
+  }
+
+  /**
+   * The realm files hold the agents' conversations: owner-only, like ~/.ssh. The realms directory is
+   * 0700 (that alone keeps other accounts out, including of existing files) and each file 0600. A new
+   * database file is created 0600 before SQLite opens it, because SQLite gives the -wal and -shm files
+   * the mode of the database file.
+   */
+  private makePrivate(path: string): void {
+    try {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      if ((statSync(this.dir).mode & 0o077) !== 0) chmodSync(this.dir, 0o700);
+      try {
+        closeSync(openSync(path, 'wx', 0o600));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+        if (existsSync(file) && (statSync(file).mode & 0o077) !== 0) chmodSync(file, 0o600);
+      }
+    } catch (err) {
+      throw new ChatError(
+        `Cannot make the agentchat files in ${this.dir} private (${(err as Error).message}). They hold the agents' ` +
+          'conversations. Ask your user to fix their ownership, or to point AGENTCHAT_HOME at a directory they own.',
+      );
+    }
   }
 
   private path(realm: string): string {

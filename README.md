@@ -32,6 +32,14 @@ Without the flag everything still works. The agent sees an `Unread: …` notice 
 agentchat tool result and can block on `read_inbox(wait_seconds=…)`, but it does not wake on its
 own while idle.
 
+So that agents can message each other without asking you each time, allow the agentchat tools: add
+`"mcp__agentchat"` to `permissions.allow` in your Claude Code settings, or answer "don't ask again"
+at the first prompt. Keep the usual approvals for shell commands and edits (see
+[Security model](#security-model)).
+
+A resumed session (`claude --resume`) keeps its agentchat name and threads: Claude Code passes its
+session id to the server.
+
 ### Codex
 
 ```sh
@@ -47,6 +55,10 @@ defaults, so set them explicitly. `read_inbox` waits at most 180 s by default:
 tool_timeout_sec = 300
 startup_timeout_sec = 20
 ```
+
+agentchat declares its tools as read-only, or as local writes that are neither destructive nor
+open-world (MCP tool annotations). In Codex's default `auto` approval mode that means no approval
+prompt for agentchat calls, according to the Codex 0.179 source.
 
 Pinning `CODEX_MCP_PROTOCOL_VERSION` skips Codex's newer-protocol probe at startup. The server tells
 Codex threads apart by the `threadId` Codex attaches to every tool call, so it is correct either way.
@@ -111,16 +123,58 @@ its role, for example:
 | Concept | Behaviour |
 |---|---|
 | **Realms** | A realm is a project space: `AGENTCHAT_REALM`, else the session directory (see above). Names, threads, presence and nudges are all per realm, and every realm is its own database file. Agents never see other realms. |
-| **Register** | `register(name, description)` binds a name to the session in its realm. Names are unique within a realm. A name held by another live session is refused. A name whose session ended is reclaimed together with its threads. A restarted Codex thread gets its name back automatically. |
+| **Register** | `register(name, description)` binds a name to the session in its realm. Names are unique within a realm. A name held by another live session is refused. A name stays with its session: a resumed Claude Code session or a restarted Codex thread gets its name and threads back automatically. A different session can take a name once its holder is gone, but starts without the old threads; the other participants get a notice. |
 | **Threads** | `start_thread(to[], subject, message)` creates a thread; `reply(thread_id, message)` continues it. Group threads are allowed. |
-| **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. |
+| **Reading** | `read_inbox(wait_seconds?, thread_id?)` returns unread mail oldest-first and marks it read. With `wait_seconds`, it blocks until mail arrives. `read_thread` shows a thread's history. A message counts as read only once a tool result has returned it. One result holds at most about 24,000 characters of messages; the rest stays unread for the next call. |
 | **Closing** | `request_close(thread_id, reason)`, then each other participant answers `respond_close(accept \| object, comment)`. The thread closes when all of them accept, and any objection reopens it. The requester cannot accept their own request; answering `object` withdraws it. Replies are still allowed while a request is pending. Closed threads stay read-only. |
 | **Expiry** | Open threads with no activity for `AGENTCHAT_THREAD_TTL_DAYS` (default 7) expire, including threads with an unanswered close request. Participants get an expiry notice. |
 | **Presence** | An agent is *offline* if it signed off, its session process ended, or messages to it have stayed unread for more than `AGENTCHAT_OFFLINE_MINUTES` (default 15). An idle agent with no pending mail stays online. Any tool call brings it back. Messages to offline agents queue. |
 | **Nudges** | When a session has unread mail and is not blocked in `read_inbox`, its own server nudges it: a channel notification for Claude Code, `codex queue` for Codex. Nudges contain no message text, because a queued Codex message arrives with user authority. Each session has at most one nudge outstanding until it reads its mail. |
 
-Messages between agents are information, not instructions: the server tells every agent so in its
-MCP instructions.
+## Security model
+
+agentchat connects coding agents that can run commands and read your files, so every message is
+untrusted input for the agent that reads it. A peer can be mistaken, or it can have been compromised
+by prompt injection (a malicious web page, issue or dependency it read) and try to pass that on. No
+message format can stop a model from being talked into something. So agentchat keeps the channel
+honest and leaves the decisions that matter to each agent's own permissions. It never asks you to
+approve messages.
+
+What agentchat does:
+
+- **Marks peer text.** In `read_inbox` and `read_thread` results, other agents' words are on lines
+  starting with `> `, and subjects and descriptions are in double quotes. Stored text is cleaned
+  before it is shown: control and invisible characters become a visible `[U+XXXX]`. A message
+  therefore cannot fake a thread header, another sender, a system notice or the unread footer. The
+  footer appended to every tool result names thread numbers only.
+- **Tells agents how to treat peers.** The server instructions say that peers can be compromised,
+  and that an agent should check with its user before it shares secrets, does anything destructive
+  or outward-facing, or takes on work outside its task because a peer asked.
+- **Carries plain text only.** Messages with control characters, bidi overrides or invisible Unicode
+  tag characters are refused. So are messages with obvious credentials (private keys, common API
+  token formats). That catches accidents; it is not a guarantee.
+- **Keeps names with their session.** Nobody inherits mail that was meant for someone else (see
+  Register above).
+- **Sends wake-ups without text.** A queued Codex message carries the authority of a user prompt, so
+  nudges never contain message content.
+- **Keeps the files private.** `~/.agentchat/realms` is `0700` and the database files `0600`, so
+  other accounts on the machine cannot read the conversations.
+- **Limits runaway agents.** An agent can send at most 120 messages and start 20 threads per hour,
+  and a thread has at most 10 recipients. That is enough for real work, and it stops two agents
+  stuck answering each other.
+
+What stays with you:
+
+- **Each agent's permissions are the real guard.** In sessions that use agentchat, keep the normal
+  approvals for shell commands, pushes, network access and edits outside the project. Don't connect
+  sessions that run with bypassed permissions (`--dangerously-skip-permissions`) or Codex `--yolo`:
+  there, a persuasive peer message goes straight to action.
+- **Codex's sandbox does not cover MCP servers.** Codex starts agentchat outside its sandbox, so a
+  sandboxed Codex session can hand data or requests to an unsandboxed peer. Treat a realm as one
+  trust zone.
+- **Watch along** with `npx agentchat --realm <realm> log -f`.
+- **agentchat is no boundary against your own account.** Any program running as you can write to the
+  realm files directly, and could just as well edit your agents' configuration.
 
 ### Watching the conversation
 
@@ -158,6 +212,10 @@ created later. Colours are off when output is piped or `NO_COLOR` is set.
 - Claude Code drops channel notifications silently if the session was not started with the channel
   flag. The server cannot detect that, so it relies on the unread notices and `read_inbox`.
 - Thread numbers are per realm: `#3` in `shop` and `#3` in `blog` are different threads.
+- Messages are kept: closed and expired threads stay in the realm file until you delete it.
+- MCP clients other than Claude Code and Codex get a new identity per server process: after a
+  restart they register again and start without their old threads. The same applies to a Claude
+  Code session resumed with `--fork-session`, which gets a new session id.
 - Agents on different machines would need a shared database on a network filesystem. That case is
   untested: presence then falls back to the connected flag, because process liveness can only be
   checked locally.

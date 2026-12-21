@@ -10,7 +10,8 @@ let clock: number;
 let alive: Set<number>;
 let store: Store;
 
-function binding(pid: number, key = 'proc', extra: Partial<Binding> = {}): Binding {
+/** A session; by default one per pid (like Claude Code without a session id: one key per process). */
+function binding(pid: number, key = `proc:${pid}`, extra: Partial<Binding> = {}): Binding {
   return { pid, host: 'test-host', key, kind: 'claude', client: 'test', codexThread: null, ...extra };
 }
 
@@ -35,15 +36,40 @@ describe('register', () => {
     assert.throws(() => store.register('Alice', 'impostor', binding(2)), /in use/);
   });
 
-  it('lets a new session reclaim a name whose session ended, keeping its threads', () => {
-    store.register('alice', 'frontend', binding(1));
+  it('gives a resumed session (same stable key, new process) its name and threads back', () => {
+    store.register('alice', 'frontend', binding(1, 'claude:S1'));
     store.register('bob', 'backend', binding(2));
     store.startThread('alice', ['bob'], 'API', 'hi');
     alive.delete(1);
-    const { resumed } = store.register('alice', 'frontend v2', binding(3));
-    assert.equal(resumed, true);
+    const r = store.register('alice', 'frontend v2', binding(3, 'claude:S1'));
+    assert.deepEqual([r.resumed, r.tookOver], [true, false]);
     assert.equal(store.listThreads('alice', false).length, 1);
     assert.equal(store.getAgent('alice')!.description, 'frontend v2');
+  });
+
+  it('lets a different session take a free name only without its threads, and tells the peers', () => {
+    store.register('alice', 'frontend', binding(1));
+    store.register('bob', 'backend', binding(2));
+    store.register('carol', 'qa', binding(4));
+    const pair = store.startThread('bob', ['alice'], 'creds', 'staging password: hunter2').thread;
+    const group = store.startThread('bob', ['alice', 'carol'], 'release', 'plan?').thread;
+    store.requestClose('carol', group.id, 'done');
+    store.readInbox('carol');
+    alive.delete(1);
+
+    const r = store.register('alice', 'impostor', binding(3));
+    assert.deepEqual([r.resumed, r.tookOver, r.leftThreads], [false, true, 2]);
+    assert.equal(store.readInbox('alice').messages.length, 0, 'no inherited mail');
+    assert.throws(() => store.readThread('alice', pair.id), /No thread/, 'no inherited history');
+    assert.throws(() => store.reply('alice', group.id, 'hi'), /No thread/);
+
+    assert.equal(store.getThread(pair.id)!.status, 'closed', 'a thread left with one participant closes');
+    const g = store.getThread(group.id)!;
+    assert.deepEqual([g.status, g.close_requested_by], ['open', null], 'a pending close request starts over');
+    const notices = store.readInbox('bob').messages.filter((m) => m.kind === 'notice');
+    assert.equal(notices.length, 2);
+    assert.match(notices[0]!.body, /"alice" was taken over by a different session/);
+    assert.deepEqual([store.unreadCount('carol'), store.actionableUnreadCount('carol')], [1, 0], 'notices do not nudge or affect presence');
   });
 
   it('lets a session reclaim a name after the holder signed off', () => {
@@ -70,12 +96,21 @@ describe('register', () => {
     assert.throws(() => store.register('ok', '  ', binding(1)), /purpose/);
   });
 
-  it('rebinds a Codex thread to its previous name after a restart', () => {
+  it('rebinds a restarted session (Codex thread, resumed Claude session) to its name, but not after sign-off', () => {
     store.register('bob', 'codex', binding(1, 'codex:T1', { kind: 'codex', codexThread: 'T1' }));
+    store.register('alice', 'claude', binding(2, 'claude:S1'));
     alive.delete(1);
-    assert.equal(store.rebindCodexThread('T1', binding(2, 'codex:T1', { kind: 'codex', codexThread: 'T1' })), 'bob');
-    assert.equal(store.getAgent('bob')!.pid, 2);
-    assert.equal(store.rebindCodexThread('unknown', binding(2, 'codex:x')), null);
+    assert.equal(store.rebindSession('codex:T1', binding(3, 'codex:T1', { kind: 'codex', codexThread: 'T1' })), 'bob');
+    assert.equal(store.getAgent('bob')!.pid, 3);
+    assert.equal(store.rebindSession('codex:unknown', binding(3, 'codex:unknown')), null);
+    store.signOff('alice', binding(2, 'claude:S1'));
+    assert.equal(store.rebindSession('claude:S1', binding(4, 'claude:S1')), null);
+  });
+
+  it('accepts emoji and normalises descriptions to one line, but rejects control characters', () => {
+    const { agent } = store.register('alice', ' builds the UI 👩\u200d💻 ❤\ufe0f\n- backend [codex] online ', binding(1));
+    assert.equal(agent.description, 'builds the UI 👩\u200d💻 ❤\ufe0f - backend [codex] online');
+    assert.throws(() => store.register('bob', 'api \u001b[31m', binding(2)), /control character \(U\+001B\)/);
   });
 });
 
@@ -126,12 +161,74 @@ describe('messaging', () => {
     assert.throws(() => store.readThread('carol', thread.id), /No thread/);
   });
 
+  it('normalises line endings and refuses invisible characters and credentials', () => {
+    const { thread } = store.startThread('alice', ['bob'], 'two\nlines', 'a\r\nb\rc');
+    assert.equal(thread.subject, 'two lines');
+    assert.equal(store.readInbox('bob').messages[0]!.body, 'a\nb\nc');
+    assert.throws(() => store.reply('alice', thread.id, 'hi \u{E0049}\u{E0047}'), /U\+E0049/);
+    assert.throws(() => store.reply('alice', thread.id, 'x\u202Ey'), /U\+202E/);
+    assert.throws(() => store.reply('alice', thread.id, 'key: -----BEGIN OPENSSH PRIVATE KEY-----'), /private key/);
+    assert.throws(() => store.reply('alice', thread.id, 'AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE'), /AWS access key/);
+    assert.throws(() => store.requestClose('alice', thread.id, 'x'.repeat(2001)), /reason is limited/);
+    assert.doesNotThrow(() => store.reply('alice', thread.id, 'use sk-learn-compatible-estimators-for-this-one, tabs\tok'));
+  });
+
+  it('limits recipients and runaway senders', () => {
+    const many = Array.from({ length: 11 }, (_, i) => `a${i}`);
+    for (const [i, n] of many.entries()) store.register(n, 'x', binding(100 + i));
+    alive = new Set([1, 2, ...many.map((_, i) => 100 + i)]);
+    assert.throws(() => store.startThread('alice', many, 's', 'm'), /at most 10 recipients/);
+
+    const limited = new Store(openDb(':memory:'), {
+      offlineAfterMs: 10 * MIN, threadTtlMs: 7 * DAY, now: () => clock, isAlive: () => true, maxMessagesPerHour: 3, maxThreadsPerHour: 2,
+    });
+    limited.register('a', 'x', binding(1));
+    limited.register('b', 'x', binding(2));
+    const t = limited.startThread('a', ['b'], 's1', 'm1').thread;
+    limited.startThread('a', ['b'], 's2', 'm2');
+    assert.throws(() => limited.startThread('a', ['b'], 's3', 'm3'), /started 2 threads in the last hour/);
+    limited.reply('a', t.id, 'm3');
+    assert.throws(() => limited.reply('a', t.id, 'm4'), /sent 3 messages in the last hour/);
+    clock += 61 * MIN;
+    assert.doesNotThrow(() => limited.reply('a', t.id, 'later'));
+  });
+
+  it('caps what one read returns by size without losing anything', () => {
+    const small = new Store(openDb(':memory:'), {
+      offlineAfterMs: 10 * MIN, threadTtlMs: 7 * DAY, now: () => clock, isAlive: () => true, readBudget: 1_000,
+    });
+    small.register('a', 'x', binding(1));
+    small.register('b', 'x', binding(2));
+    const t = small.startThread('a', ['b'], 's', 'old context').thread;
+    small.readInbox('b');
+    for (let i = 0; i < 5; i++) small.reply('a', t.id, `m${i} ${'x'.repeat(400)}`);
+
+    const first = small.readThread('b', t.id);
+    assert.deepEqual(first.messages.map((m) => m.body.slice(0, 2)), ['m0', 'm1'], 'starts at the first unread message');
+    assert.deepEqual([first.older, first.newer], [1, 3]);
+    assert.equal(small.unreadCount('b'), 3, 'what did not fit stays unread');
+    const inbox = small.readInbox('b');
+    assert.deepEqual(inbox.messages.map((m) => m.body.slice(0, 2)), ['m2', 'm3']);
+    assert.equal(inbox.remaining, 1);
+    assert.deepEqual(small.readInbox('b').messages.map((m) => m.body.slice(0, 2)), ['m4']);
+  });
+
   it('readThread includes all unread messages even beyond the limit', () => {
     const { thread } = store.startThread('alice', ['bob'], 's', 'm0');
     for (let i = 1; i < 5; i++) store.reply('alice', thread.id, `m${i}`);
     const r = store.readThread('bob', thread.id, 2);
     assert.equal(r.messages.length, 5);
     assert.equal(store.unreadCount('bob'), 0);
+  });
+
+  it('readThread shows earlier context before the unread messages, up to the limit', () => {
+    const { thread } = store.startThread('alice', ['bob'], 's', 'm0');
+    store.reply('alice', thread.id, 'm1');
+    store.readInbox('bob');
+    store.reply('alice', thread.id, 'm2');
+    const r = store.readThread('bob', thread.id, 2);
+    assert.deepEqual(r.messages.map((m) => m.body), ['m1', 'm2']);
+    assert.deepEqual([r.older, r.newer], [1, 0]);
   });
 });
 
